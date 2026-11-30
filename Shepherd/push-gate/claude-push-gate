@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+'''
+Claude Code PreToolUse hook for Bash: whitelist gate for git push.
+
+allow: the whole command is exactly
+         [cd DIR &&] git [-C DIR]... push [safe opts] REMOTE REFSPEC... [2>&1] [| tail N]
+       and every destination is an allow-listed (repo top-level, remote, branch) from
+       ~/.claude/push_allow_list.jsonl (managed with git-allow-push), the remote's push
+       URLs are unchanged since it was allowed, and no config widens the push
+deny:  anything else that looks like it could push
+none:  everything else
+
+A guard against unintended pushes, not a sandbox: a command that writes a script and a
+later command that runs it can't be seen from here.
+'''
+
+import codecs
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+ALLOW_FILE = os.path.expanduser('~/.claude/push_allow_list.jsonl')
+
+SAFE_OPTS = {'-f', '--force', '--force-if-includes', '-u', '--set-upstream', '-q', '--quiet',
+             '-v', '--verbose', '--no-verify', '--progress', '--porcelain', '-n', '--dry-run',
+             '--atomic', '--no-atomic', '--no-follow-tags'}
+# shell metacharacters that can't appear in a whitelisted push
+FORBIDDEN = set('$`(){};#\\<>|&*?[]!~\n\r')
+TAIL_RE = re.compile(r'(?:\s+2>&1)?(?:\s*\|\s*tail(?:\s+-n)?\s+-?\d+)?\s*$')
+CD_RE = re.compile(r'^cd\s+(\S+)\s*&&\s*(.*)$', re.S)
+GENERIC = ('git push is only allowed as a standalone command of the form '
+           '`[cd DIR &&] git [-C DIR] push [opts] REMOTE BRANCH [2>&1] [| tail -N]` to a target '
+           'allowed with git-allow-push. If this command is not a push, keep the word "push" out '
+           'of it (e.g. write a commit message with the Write tool and use git commit -F FILE)')
+
+
+class Deny(Exception):
+    pass
+
+
+class NotStandalone(Exception):
+    pass
+
+
+def decide(decision, reason):
+    # the reason can quote the command or a remote URL: never echo credentials
+    reason = redact_userinfo(reason)
+    reason = re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^\s?]*)\?\S*', r'\1?***', reason)
+    print(json.dumps({'hookSpecificOutput': {
+        'hookEventName': 'PreToolUse',
+        'permissionDecision': decision,
+        'permissionDecisionReason': reason}}))
+    sys.exit(0)
+
+
+def git(cwd, *args):
+    r = subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def push_aliases(cwd):
+    '''names of git aliases (global or for cwd's repo) that expand to a push'''
+    out = git(cwd, 'config', '--get-regexp', r'^alias\.') or ''
+    vals = {}
+    for line in out.splitlines():
+        name, _, val = line.partition(' ')
+        vals[name[len('alias.'):].lower()] = val  # git alias names are case-insensitive
+    names = set()
+    refs = {}
+    for name, value in vals.items():
+        norm = re.sub(r'[\'"\\]', '', value)
+        if re.search(r'\bpush\b|send-pack', norm):
+            names.add(name)
+        if value.startswith('!'):
+            refs[name] = set(re.findall(r'[\w.-]+', norm.lower()))
+            continue
+        try:
+            words = shlex.split(value)
+        except ValueError:
+            continue
+        while words and words[0].startswith('-'):
+            takes_arg = words[0] in ('-c', '-C', '--config-env')
+            del words[:2 if takes_arg else 1]
+        refs[name] = {words[0].lower()} if words else set()
+    while True:
+        more = {n for n, words in refs.items() if n not in names and words & names}
+        if not more:
+            return names
+        names |= more
+
+
+def unexpanded(cmd):
+    '''cmd with $'...' decoded and other expansions dropped, so pu${x}sh reads as push'''
+    def ansi_c(m):
+        try:
+            return codecs.decode(m.group(1), 'unicode_escape')
+        except (UnicodeDecodeError, ValueError):
+            return m.group(1)
+    s = re.sub(r"\$'((?:[^'\\]|\\.)*)'", ansi_c, cmd)
+    return re.sub(r'\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`|\$\w+', '', s)
+
+
+def suspicious(cmd, cwd, unresolved=False):
+    '''could this command push? (deliberately broad; quotes and backslashes ignored)'''
+    norm = re.sub(r'[\'"\\]', '', cmd)
+    stripped = re.sub(r'[\'"\\]', '', unexpanded(cmd))
+    hasgit = any(re.search(r'\bgit\b|git-', text) for text in (norm, stripped))
+    # A command word containing an expansion can itself resolve to git.
+    if re.search(r'(?:^|[;&|\n])\s*[^\s;&|]*[$`*?\[][^\s;&|]*\s+push\b', norm):
+        return True
+    if hasgit:
+        for text in (norm, stripped):
+            if re.search(r'\bpush\b', re.sub(r'\bstash\s+push\b', '', text)):
+                return True
+        # a git subcommand that comes from an expansion (git $x) can't be checked
+        if re.search(r'\bgit\s+(?:-[Cc]\s+\S+\s+|-(?![Cc]\s)\S+\s+)*[$`]', norm):
+            return True
+    if re.search(r'send-pack|receive-pack|autocorrect', norm):
+        return True
+    if re.search(r'\bgh\b', norm) and re.search(r'git/refs|\brepo\s+sync\b|\bpr\s+(?:(?:-R\s*|--repo[=\s]+)\S+\s+)?(?:merge|update-branch)\b|\bpush\b', norm):
+        return True
+    if (re.search(r'\bgh\s+api\b', norm) and re.search(r'\bgraphql\b', norm)
+            and re.search(r'\b(updateRefs?|enablePullRequestAutoMerge|createRef|deleteRef|createCommitOnBranch|mergeBranch|mergePullRequest|updatePullRequestBranch)\b', norm)):
+        return True
+    # gh api calls that write a branch: the contents and merges endpoints
+    if (re.search(r'\bgh\s+api\b', norm) and re.search(r'/contents/|/merges\b|/pulls/\d+/(?:merge|update-branch)\b|/merge-upstream\b', norm)
+            and re.search(r'(-X|--method)[=\s]*(PUT|POST|PATCH|DELETE)|\s-[fF]|--(raw-)?field|--input', norm, re.I)):
+        return True
+    if hasgit:
+        # Keep shell directory changes across commands, but scope git -C to one command.
+        boundaries = ';&|()\n'
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=boundaries)
+        lexer.whitespace = ' \t\r'
+        lexer.whitespace_split = True
+        lexer.commenters = ''
+        try:
+            words = list(lexer)
+        except ValueError:
+            words = norm.split()
+        dirs = {cwd}
+        shell_dirs = {None, cwd} if unresolved else {cwd}
+        explicit_git_dir = False
+        env_chdir = False
+        subcommands = set()
+
+        unresolved_commands = set()
+
+        def command_position(i):
+            '''git as the command word, not an argument (grep -rn git README)'''
+            wrappers = ('exec', 'time', 'command', 'env', 'sudo', 'nice', 'nohup', 'timeout', 'stdbuf')
+            start = i
+            while start and not all(c in boundaries for c in words[start - 1]):
+                if words[start - 1] in ('{', 'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!'):
+                    break
+                start -= 1
+            while start < i and re.match(r'[A-Za-z_]\w*=', words[start]):
+                start += 1
+            return start == i or os.path.basename(words[start]) in wrappers
+
+        def targets(parents, path):
+            if not path or set(path) & set('$`*?[]') or all(c in boundaries for c in path):
+                return {None}
+            # shlex drops quotes. Check both ~/dir and a literal directory named ~.
+            paths = {path, os.path.expanduser(path)} if path.startswith('~') else {path}
+            existing = set()
+            for name in paths:
+                for parent in parents:
+                    if parent is None and not os.path.isabs(name):
+                        existing.add(None)
+                        continue
+                    target = os.path.realpath(os.path.join(parent or '', name))
+                    if os.path.isdir(target):
+                        existing.add(target)
+                        dirs.add(target)
+            return existing or {None}
+
+        for i, word in enumerate(words):
+            j = i + 1
+            if all(c in boundaries for c in word):
+                env_chdir = False
+            elif word.startswith('GIT_DIR='):
+                explicit_git_dir = True
+            elif os.path.basename(word) in ('sh', 'bash', 'dash', 'ksh', 'zsh') and command_position(i):
+                while j < len(words) and words[j].startswith('-'):
+                    option = words[j]
+                    j += 1
+                    if not option.startswith('--') and 'c' in option:
+                        if j < len(words) and suspicious(words[j], cwd, unresolved=True):
+                            return True
+                        break
+            elif os.path.basename(word) == 'env' and command_position(i):
+                for arg in words[j:]:
+                    if all(c in boundaries for c in arg):
+                        break
+                    if arg.startswith('-C') or arg == '--chdir' or arg.startswith('--chdir='):
+                        env_chdir = True
+                        break
+            elif word in ('cd', 'pushd'):
+                if words[j:j + 1] == ['--']:
+                    j += 1
+                path = words[j] if j < len(words) else ''
+                if ((word == 'pushd' and path.startswith('+')) or path.startswith('-') or '..' in path.split('/') or
+                        (not os.path.expanduser(path).startswith(('/', './')) and os.environ.get('CDPATH'))):
+                    shell_dirs.add(None)
+                else:
+                    # A conditional or subshell can leave the original cwd intact.
+                    shell_dirs |= targets(shell_dirs, path)
+            elif os.path.basename(word) == 'git':
+                other_git_dir = explicit_git_dir
+                command_dirs = {None} if env_chdir else shell_dirs
+                while j < len(words) and words[j].startswith('-'):
+                    option = words[j]
+                    j += 1
+                    if option == '-C':
+                        command_dirs = targets(command_dirs, words[j] if j < len(words) else '')
+                        j += 1
+                    elif option in ('-c', '--config-env', '--git-dir', '--work-tree', '--namespace'):
+                        if option == '--git-dir':
+                            other_git_dir = True
+                        j += 1
+                    elif option.startswith('--git-dir='):
+                        other_git_dir = True
+                if j < len(words) and not all(c in boundaries for c in words[j]):
+                    subcommands.add(words[j].lower())
+                    if (other_git_dir or None in command_dirs) and command_position(i):
+                        unresolved_commands.add(words[j])
+        if unresolved_commands:
+            # Git runs its own commands (built-in or git-* programs) before consulting aliases.
+            commands = git(cwd, '--list-cmds=builtins,main,others') or ''
+            if unresolved_commands.difference(commands.splitlines()):
+                raise Deny('cannot resolve directory for git alias lookup')
+        for a in set().union(*(push_aliases(x) for x in dirs)):
+            if a in subcommands or re.search(r'\bgit\b.*\s' + re.escape(a) + r'(?=[\s;&|()]|$)', norm, re.I | re.S):
+                return True
+        # with help.autocorrect on, git runs a mistyped command (git psuh) as the one it guesses
+        for x in dirs:
+            ac = (git(x, 'config', '--get', 'help.autocorrect') or '').lower()
+            if ac and ac not in ('0', 'false', 'never', 'show'):
+                raise Deny(f'help.autocorrect is set to {ac!r} in {x}, so a mistyped git command could '
+                           'run as a push; the user should unset it (git config --unset help.autocorrect)')
+    return False
+
+
+def resolve(cur, path):
+    return os.path.realpath(os.path.join(cur, os.path.expanduser(path)))
+
+
+def parse_push(cmd, cwd):
+    '''(dir, remote, refspecs, opts) for a standalone push; NotStandalone or Deny otherwise'''
+    cmd = cmd.strip()
+    main = cmd[:TAIL_RE.search(cmd).start()]
+    d = cwd
+    m = CD_RE.match(main)
+    if m:
+        dtxt, main = m.groups()
+        if set(dtxt[1:] if dtxt.startswith('~') else dtxt) & FORBIDDEN:
+            raise NotStandalone('unsupported characters in cd target')
+        target = shlex.split(dtxt)[0]
+        # bash cd resolves .. logically and searches CDPATH for relative names; we can't follow it
+        if '..' in target.split('/') or not target.startswith(('/', '~', './')):
+            raise NotStandalone('cd target must be absolute, ~ or ./ and contain no ..')
+        # bash only expands an unquoted leading ~; a quoted one is a literal directory name
+        if target.startswith('~') and not dtxt.startswith('~'):
+            raise NotStandalone('quoted ~ in cd target')
+        d = resolve(d, target)
+    bad = set(main) & FORBIDDEN
+    if bad:
+        raise NotStandalone('contains ' + ' '.join(sorted(repr(c) for c in bad)))
+    words = shlex.split(main)
+    if not words or words[0] != 'git':
+        raise NotStandalone('not a plain git command')
+    i = 1
+    while i + 1 < len(words) and words[i] == '-C':
+        d = resolve(d, words[i + 1])
+        i += 2
+    if i >= len(words) or words[i] != 'push':
+        raise NotStandalone('only `git [-C DIR] push` is accepted')
+    opts, pos, endopts = [], [], False
+    for w in words[i + 1:]:
+        if not endopts and w == '--':
+            endopts = True
+        elif not endopts and w.startswith('-'):
+            if not (w in SAFE_OPTS or w.startswith('--force-with-lease') or re.fullmatch(r'-[fuqvn]+', w)):
+                raise Deny(f'push option {w} is not allowed')
+            opts.append(w)
+        else:
+            pos.append(w)
+    if len(pos) < 2:
+        raise Deny('name the remote and branch explicitly: git push <remote> <branch>')
+    return d, pos[0], pos[1:], opts
+
+
+def load_allow():
+    entries = []
+    try:
+        with open(ALLOW_FILE) as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return entries
+    except OSError as e:
+        print(f'claude-push-gate: cannot read {ALLOW_FILE}: {e}', file=sys.stderr)
+        return entries
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+            entry = {'dir': os.path.realpath(e['dir']), 'remote': e['remote'], 'branch': e['branch']}
+            # entries made before URL pinning have no pushurls; kept so the deny can say so
+            entry['pushurls'] = list(e['pushurls']) if 'pushurls' in e else None
+        except (ValueError, KeyError, TypeError):
+            print(f'claude-push-gate: ignoring bad line {n} in {ALLOW_FILE} (re-add with git-allow-push)',
+                  file=sys.stderr)
+            continue
+        entries.append(entry)
+    return entries
+
+
+def redact_userinfo(text):
+    return re.sub(r'//[^/@\s]+@', '//***@', text)
+
+
+def redact(urls):
+    '''hide any user:password or query string in URLs before they go into a message'''
+    return [re.sub(r'\?.*', '?***', redact_userinfo(u)) for u in urls or []]
+
+
+def local_branch(d, ref):
+    b = ref[len('refs/heads/'):] if ref.startswith('refs/heads/') else ref
+    # show-ref, not rev-parse, which would also accept expressions like pr-foo^
+    if git(d, 'show-ref', '--verify', '--quiet', f'refs/heads/{b}') is None:
+        raise Deny(f'{ref} is not a local branch')
+    return b
+
+
+def check_allowed(d, remote, refspecs, opts, allow):
+    top = git(d, 'rev-parse', '--show-toplevel')
+    if not top:
+        raise Deny(f'{d} is not a git repository')
+    top = os.path.realpath(top)
+    branches = set()
+    for spec in refspecs:
+        s = spec[1:] if spec.startswith('+') else spec
+        src, sep, dst = s.partition(':')
+        if not src or ':' in dst or '*' in s:
+            raise Deny(f'refspec {spec!r} is not allowed (no deletes, globs or multiple colons)')
+        if src == 'HEAD':
+            cur = git(d, 'symbolic-ref', '-q', 'HEAD') or ''
+            if not cur.startswith('refs/heads/'):
+                raise Deny('HEAD is detached; push a named branch')
+            srcb = cur[len('refs/heads/'):]
+        elif re.fullmatch(r'[0-9a-f]{40}', src) and sep:
+            # an exact commit (what shepherd reviewed) to an explicit branch
+            if git(d, 'cat-file', '-e', src + '^{commit}') is None:
+                raise Deny(f'{src} is not a commit in {d}')
+            srcb = None
+        else:
+            srcb = local_branch(d, src)
+        if sep and not dst.startswith('refs/'):
+            # git resolves an unqualified destination against the remote's refs, which may be a tag
+            raise Deny(f'write the destination in full: {src}:refs/heads/{dst}')
+        dstb = dst if sep else srcb
+        if sep:
+            if not dstb.startswith('refs/heads/'):
+                raise Deny(f'destination {dstb} is not a branch')
+            dstb = dstb[len('refs/heads/'):]
+        branches.add(dstb)
+
+    urls = (git(d, 'remote', 'get-url', '--push', '--all', remote) or '').splitlines()
+    for b in sorted(branches):
+        match = [e for e in allow if (e['dir'], e['remote'], e['branch']) == (top, remote, b)]
+        readd = f'git-allow-push --dir {top} --branch {b} --remote {remote}'
+        if not match:
+            raise Deny(f'push to {remote}/{b} from {top} is not allowed (the user can allow it with: {readd})')
+        if all(e['pushurls'] is None for e in match):
+            raise Deny(f'the allow-list entry for {remote}/{b} in {top} predates push-URL pinning and has no '
+                       f'recorded URLs; the user must re-run: {readd}')
+        if all(e['pushurls'] != urls for e in match):
+            raise Deny(f'push URL of {remote} is now {redact(urls)}, not {redact(match[0]["pushurls"])} as when it was allowed '
+                       f'(the user must re-run git-allow-push to accept the new URL)')
+
+    def cfg(key, *flags):
+        # --get gives the effective (last) value when several config files set it
+        return git(d, 'config', *flags, '--get', key)
+    if cfg(f'remote.{remote}.mirror', '--type=bool') == 'true':
+        raise Deny(f'remote.{remote}.mirror is set')
+    if git(d, 'config', '--get-all', f'remote.{remote}.push'):
+        raise Deny(f'remote.{remote}.push is configured and could change the destination')
+    for key in ('core.sshCommand', f'remote.{remote}.vcs', f'remote.{remote}.receivepack'):
+        if cfg(key) is not None:
+            raise Deny(f'{key} is configured')
+    for key in ('GIT_SSH', 'GIT_SSH_COMMAND'):
+        if key in os.environ:
+            raise Deny(f'{key} is set')
+    if cfg('push.followTags', '--type=bool') == 'true' and '--no-follow-tags' not in opts:
+        raise Deny('push.followTags is set; add --no-follow-tags')
+    # git applies the two keys in config order, so either one can win; deny if either recurses
+    if ((cfg('push.recurseSubmodules') or 'no') not in ('no', 'false', 'check')
+            or cfg('submodule.recurse', '--type=bool') == 'true'):
+        raise Deny('push.recurseSubmodules or submodule.recurse would push submodules too')
+    return f'{remote}/{",".join(sorted(branches))} from {top}'
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    # Monitor runs shell commands too
+    if not isinstance(data, dict) or data.get('tool_name') not in ('Bash', 'Monitor'):
+        return
+    ti = data.get('tool_input')
+    cmd = ti.get('command') if isinstance(ti, dict) else None
+    if not isinstance(cmd, str):
+        return
+    cwd = data.get('cwd') if isinstance(data.get('cwd'), str) else os.getcwd()
+    try:
+        if not suspicious(cmd, cwd):
+            return
+        try:
+            d, remote, refspecs, opts = parse_push(cmd, cwd)
+        except (NotStandalone, ValueError) as e:
+            decide('deny', f'{GENERIC} [{e}]')
+        decide('allow', 'allow-listed push: ' + check_allowed(d, remote, refspecs, opts, load_allow()))
+    except Deny as e:
+        decide('deny', str(e))
+    except Exception as e:
+        decide('deny', f'claude-push-gate internal error on a possible push: {e!r}')
+
+
+if __name__ == '__main__':
+    main()
