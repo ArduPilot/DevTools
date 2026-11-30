@@ -1,0 +1,131 @@
+#!/bin/bash
+# Wrapper for the /codex slash command that threads context across calls.
+#
+# Plain `codex exec` is one-shot: each run starts with no memory of the last.
+# This keeps a per-directory Codex session id and resumes it, so successive
+# /codex calls in the same working dir form one ongoing conversation. The id is
+# remembered under $CODEX_HOME/.claude-threads keyed by the cwd.
+#
+# The id stored is the one from the "session id:" line codex prints for this
+# run (not the newest rollout on disk, which may be another directory's run or
+# a sub-agent that can't be resumed).
+#
+# Start a fresh thread (drop prior context):
+#   codex-session --new [prompt]      # also: new | reset | --reset
+# The prompt may instead be given on stdin:
+#   codex-session --new <<'EOF' ... EOF
+# CODEX_THREAD=name keeps a separate named thread in the same directory, so a
+# background job doesn't take over the interactive /codex thread.
+set -u
+
+CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+threads="$CODEX_HOME/.claude-threads"
+mkdir -p -m 700 -- "$threads" || exit 1
+# without it every directory would share one thread file
+command -v sha1sum >/dev/null || { echo "codex-session: sha1sum not found" >&2; exit 1; }
+if [ -n "${CODEX_THREAD:-}" ]; then
+  sid_file="$threads/$(printf '%s\n%s\n' "$(pwd)" "$CODEX_THREAD" | sha1sum | cut -c1-16).sid"
+else
+  sid_file="$threads/$(pwd | sha1sum | cut -c1-16).sid"
+fi
+
+reset=0
+case "${1:-}" in
+  --new|--reset|new|reset) reset=1; shift ;;
+esac
+
+# The prompt comes from the arguments, or from stdin when there are none (a
+# quoted heredoc passes text verbatim: no $, backtick or brace expansion).
+if [ $# -gt 0 ]; then
+  prompt="$*"
+elif [ ! -t 0 ]; then
+  prompt=$(cat)
+else
+  prompt=""
+fi
+
+# Callers often put the flag inside the prompt ("--new review ..." as one
+# argument, or as the first word of a heredoc); dashed spellings only.
+case "$prompt" in
+  --new|--reset|--new[[:space:]]*|--reset[[:space:]]*)
+    reset=1; prompt=${prompt#--new}; prompt=${prompt#--reset}
+    prompt="${prompt#"${prompt%%[![:space:]]*}"}" ;;
+esac
+
+exec 9>"$sid_file.lock" || exit 1
+flock 9 || exit 1
+
+if [ $reset = 1 ]; then
+  rm -f "$sid_file"
+  [ -n "$prompt" ] || { echo ">> [codex] thread reset for $(pwd)"; exit 0; }
+fi
+[ -n "$prompt" ] || { echo "usage: codex-session [--new] <prompt>   (or the prompt on stdin)" >&2; exit 2; }
+
+rollout_for() {  # $1=uuid -> path of that session's rollout, if any
+  compgen -G "$CODEX_HOME/sessions/*/*/*/rollout-*-$1.jsonl" 2>/dev/null | head -1
+}
+
+# A stored id is only safe to resume if its rollout still exists and was
+# recorded in this same directory. Anything else is stale or foreign.
+resumable() {
+  local uuid=$1 f
+  [ -n "$uuid" ] || return 1
+  f=$(rollout_for "$uuid")
+  [ -n "$f" ] || return 1
+  # codex records the physical path, which differs from $PWD under a symlink
+  python3 - "$f" "$PWD" <<'PYTHON'
+import json, os, sys
+try:
+    with open(sys.argv[1]) as f:
+        meta = json.loads(f.readline())
+    cwd = meta["payload"]["cwd"]
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+sys.exit(cwd not in (sys.argv[2], os.getcwd()))
+PYTHON
+}
+
+sid=""
+[ -s "$sid_file" ] && sid=$(tr -d '[:space:]' < "$sid_file")
+
+out=$(mktemp "${TMPDIR:-/tmp}/codex-session.XXXXXX")
+trap 'rm -f "$out"' EXIT
+
+run() {  # streams codex output live while capturing it for the id
+  # the prompt goes on stdin ("-"): a single argument is limited to 128k on Linux
+  if [ -n "${1:-}" ]; then
+    printf '%s' "$prompt" | codex exec resume --skip-git-repo-check "$1" - 9>&- 2>&1 | tee "$out"
+  else
+    printf '%s' "$prompt" | codex exec --skip-git-repo-check - 9>&- 2>&1 | tee "$out"
+  fi
+  return "${PIPESTATUS[1]}"
+}
+
+if resumable "$sid"; then
+  echo ">> [codex] resuming session $sid"
+  run "$sid"; rc=$?
+  # A resume can still fail if the session turns out to be unusable (e.g. it is
+  # a multi-agent sub-agent). Don't strand the caller: start clean and retry.
+  if [ $rc -ne 0 ] && grep -qE 'multi-agent v2 sub-agents|turn/start failed|-32600' "$out"; then
+    echo ">> [codex] resume rejected; starting a fresh session"
+    rm -f "$sid_file"
+    run ""; rc=$?
+  fi
+else
+  [ -n "$sid" ] && echo ">> [codex] stored session $sid is stale or from another directory; starting new"
+  echo ">> [codex] starting new session"
+  run ""; rc=$?
+fi
+
+# Record the id codex reported for THIS run, so the next call continues it.
+uuid=$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' "$out" \
+       | grep -m1 -oE 'session id: *[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
+       | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+if [ -n "$uuid" ]; then
+  printf '%s\n' "$uuid" > "$sid_file"
+else
+  # Couldn't determine it; drop the stored id rather than leave a wrong one.
+  rm -f "$sid_file"
+  echo ">> [codex] warning: could not determine session id; next call starts a new thread" >&2
+fi
+exit $rc

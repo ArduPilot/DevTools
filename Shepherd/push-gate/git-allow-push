@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+'''
+Allow Claude Code sessions to git push one branch of one repo to one remote.
+
+  git-allow-push                    allow current repo, current branch, default remote
+  git-allow-push -b pr-foo          allow pr-foo in whichever worktree of this repo has it checked out
+  git-allow-push -b pr-foo -r myfork --dir ~/ardupilot
+  git-allow-push --list
+  git-allow-push --remove           remove the entry for current repo/branch/remote
+  git-allow-push --remove-all       remove every entry for the current repo
+  git-allow-push --prune            remove entries whose directory no longer exists
+
+The default remote is $GIT_ALLOW_PUSH_REMOTE, else "origin".
+
+Entries go in ~/.claude/push_allow_list.jsonl and are enforced by the
+claude-push-gate PreToolUse hook. The remote's push URLs are recorded too;
+re-run after changing them.
+'''
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ALLOW_FILE = os.path.expanduser('~/.claude/push_allow_list.jsonl')
+
+
+def git(cwd, *args):
+    r = subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def load(strict=False):
+    try:
+        with open(ALLOW_FILE) as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return []
+    entries = []
+    for n, l in enumerate(lines, 1):
+        if not l.strip():
+            continue
+        try:
+            e = json.loads(l)
+            e['dir'], e['remote'], e['branch']
+        except (ValueError, KeyError, TypeError):
+            if strict:
+                sys.exit(f'cannot update {ALLOW_FILE}: bad line {n}')
+            print(f'ignoring bad line {n} in {ALLOW_FILE}', file=sys.stderr)
+            continue
+        entries.append(e)
+    return entries
+
+
+def lock():
+    '''hold an exclusive lock for the whole read-modify-write'''
+    f = open(ALLOW_FILE + '.lock', 'w')
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def save(entries):
+    tmp = f'{ALLOW_FILE}.tmp.{os.getpid()}'
+    # private: push URLs can carry credentials
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        for e in entries:
+            f.write(json.dumps(e) + '\n')
+    os.replace(tmp, ALLOW_FILE)
+
+
+def redact(urls):
+    '''hide any user:password or query string in URLs before printing them'''
+    return ' '.join(re.sub(r'\?.*', '?***', re.sub(r'//[^/@\s]+@', '//***@', u)) for u in urls)
+
+
+def worktree_dirs(d):
+    '''every worktree path of the repo containing d, detached ones included'''
+    out = (git(d, 'worktree', 'list', '--porcelain') or '').splitlines()
+    return {os.path.realpath(l[len('worktree '):]) for l in out if l.startswith('worktree ')}
+
+
+def worktrees(d):
+    '''{branch: worktree path} for every worktree of the repo containing d'''
+    out, path = {}, None
+    for line in (git(d, 'worktree', 'list', '--porcelain') or '').splitlines():
+        if line.startswith('worktree '):
+            path = os.path.realpath(line[len('worktree '):])
+        elif line.startswith('branch refs/heads/') and path:
+            out[line[len('branch refs/heads/'):]] = path
+    return out
+
+
+def key(e):
+    return (os.path.realpath(e['dir']), e['remote'], e['branch'])
+
+
+def main():
+    ap = argparse.ArgumentParser(description='allow Claude sessions to push a branch')
+    ap.add_argument('--dir', '-d', help='repository directory (default: the worktree that has --branch '
+                    'checked out, else the current directory)')
+    ap.add_argument('--branch', '-b', help='branch (default: current branch)')
+    remote = os.environ.get('GIT_ALLOW_PUSH_REMOTE') or 'origin'
+    ap.add_argument('--remote', '-r', default=remote, help=f'remote name (default: {remote})')
+    ap.add_argument('--list', '-l', action='store_true', help='show the allow list')
+    ap.add_argument('--remove', action='store_true', help='remove the matching entry')
+    ap.add_argument('--remove-all', action='store_true', help='remove all entries for the repo')
+    ap.add_argument('--prune', action='store_true',
+                    help='remove entries whose directory no longer exists (e.g. removed worktrees)')
+    args = ap.parse_args()
+
+    if args.list:
+        for e in load():
+            urls = redact(e['pushurls']) if 'pushurls' in e else '(no urls: re-add)'
+            print(f"{e['dir']}  {e['remote']}/{e['branch']}  {urls}  (added {e.get('added', '?')})")
+        return
+
+    os.makedirs(os.path.dirname(ALLOW_FILE), exist_ok=True)
+    _lock = lock()  # held until exit
+    entries = load(strict=True)
+
+    if args.prune:
+        # explicit, as a missing dir may only be an unmounted disk
+        keep = [e for e in entries if os.path.isdir(e['dir'])]
+        for e in entries:
+            if e not in keep:
+                print(f"removed: {e['dir']}  {e['remote']}/{e['branch']}")
+        save(keep)
+        return
+
+    top = git(args.dir or '.', 'rev-parse', '--show-toplevel')
+    if not top:
+        sys.exit(f'{args.dir or "."} is not a git repository')
+    top = os.path.realpath(top)
+
+    common = git(top, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    if not common:
+        sys.exit(f'cannot identify repository for {top}')
+    common = os.path.realpath(common)
+    wts = worktrees(top)
+    if args.remove_all:
+        dirs = worktree_dirs(top) | {top}
+        keep = [e for e in entries if os.path.realpath(e['dir']) not in dirs and e.get('common_dir') != common]
+        save(keep)
+        print(f'removed {len(entries) - len(keep)} entries for {top} and its worktrees')
+        return
+
+    if args.branch and not args.dir:
+        if args.branch in wts:
+            if wts[args.branch] != top:
+                print(f'{args.branch} is checked out in {wts[args.branch]}; using that worktree')
+            top = wts[args.branch]
+        else:
+            print(f'warning: {args.branch} is not checked out in any worktree of this repo; using {top} '
+                  '(/shepherd needs it checked out there)')
+
+    branch = args.branch or git(top, 'symbolic-ref', '--short', '-q', 'HEAD')
+    if not branch:
+        sys.exit('detached HEAD: give --branch')
+    # removing must work after the remote is gone, or its entry is stranded
+    if not args.remove and git(top, 'remote', 'get-url', args.remote) is None:
+        sys.exit(f'{top} has no remote named {args.remote}')
+
+    # an entry for this branch in a sibling worktree that doesn't have it checked out is a mistake
+    siblings = worktree_dirs(top) - {top}  # detached ones too
+
+    def stale(e):
+        d = os.path.realpath(e['dir'])
+        return (e['remote'], e['branch']) == (args.remote, branch) and d in siblings and wts.get(branch) != d
+
+    new = {'common_dir': common, 'dir': top, 'remote': args.remote, 'branch': branch}
+    if args.remove:
+        keep = [e for e in entries if key(e) != key(new) and not stale(e)]
+        if len(keep) == len(entries):
+            sys.exit(f'no entry for {args.remote}/{branch} in {top}')
+        save(keep)
+        print(f'removed: {top}  {args.remote}/{branch}')
+        return
+
+    for e in filter(stale, entries):
+        print(f"replacing entry in {e['dir']}, which does not have {branch} checked out")
+    entries = [e for e in entries if not stale(e)]
+    new['pushurls'] = git(top, 'remote', 'get-url', '--push', '--all', args.remote).splitlines()
+    new['added'] = time.strftime('%Y-%m-%d %H:%M')
+    old = [e for e in entries if key(e) == key(new)]
+    if old and old[0].get('common_dir') == common and old[0].get('pushurls') == new['pushurls']:
+        save(entries)
+        print(f'already allowed: {top}  {args.remote}/{branch}')
+        return
+    entries = [e for e in entries if key(e) != key(new)] + [new]
+    save(entries)
+    print(f"{'updated' if old else 'allowed'}: {top}  {args.remote}/{branch}  -> {redact(new['pushurls'])}")
+
+
+if __name__ == '__main__':
+    main()

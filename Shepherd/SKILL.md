@@ -1,0 +1,339 @@
+---
+name: shepherd
+description: Shepherd one of the user's draft AIReview PRs to done — clean local Claude review, clean local Codex review, AP-Review ACCEPT on the PR, and green CI, all at the same head — fixing and pushing in a loop that re-checks every 30 minutes. Use when the user runs /shepherd NNNN, /shepherd status, /shepherd resume|stop|coder NNNN, or when the loop's own "/shepherd tick" fires.
+---
+
+# /shepherd — take a draft PR to "ready"
+
+The goal for each PR is that **one head commit** has all four of:
+
+1. **claude** — a clean local Claude review (fresh subagent, no prior context)
+2. **codex** — a clean local Codex review (fresh Codex thread)
+3. **apreview** — `Verdict: ACCEPT` from the AP-Review bot, reviewed at that head
+4. **ci** — every check green
+
+Any new commit makes all four stale, so fix in batches and push as rarely as possible.
+
+The helper `~/.claude/skills/shepherd/shepherd.py` (call it `H` below) owns the state,
+which is in `~/.claude/shepherd/$CLAUDE_CODE_SESSION_ID.json`. Use it for every fact it
+can give you, rather than re-deriving facts by hand. It prints JSON for everything except
+`status`.
+
+## Dispatch on `$ARGUMENTS`
+
+| argument | action |
+|---|---|
+| `NNNN`, `owner/repo#NNNN` or a PR URL (`https://github.com/ArduPilot/ardupilot/pull/34131`, any repo; the URL is the unambiguous form for multi-repo work) | **start**: see below. In `resume`/`stop`, a bare number, `owner/repo#NNNN` or the URL's `owner/repo#NNNN` all work. |
+| `help` | show the user the command list from this table and the four goals, briefly. Do nothing else. |
+| `status` (or nothing) | run `H status` and show its table verbatim. Add one line per blocked PR repeating its question. Do nothing else. |
+| `status all` | run `H status --all`, which shows every live Claude session's shepherded PRs, read-only, with a branch column. It also lists every open draft AIReview PR of the user's that no live session is driving, as `candidate` rows, with live AP-Review and CI status and what is needed before shepherd can start (usually a git-allow-push entry). Show the table verbatim and add the blocked questions. Pass `--stale` to include sessions that have exited, and `--done` to include finished or stopped PRs. Do nothing else; never act on another session's PR. |
+| `tick` | **tick**: the loop body, below. This is what the cron job sends. |
+| `resume NNNN [answer…]` | run `H set NNNN active` to confirm ownership, then apply the user's answer, make sure the loop exists, then run a tick for that PR now |
+| `stop NNNN` | `H set NNNN stopped --note "stopped by user"`. If no active PRs remain, delete the cron job and run `H cron none`. |
+| `coder NNNN [claude\|codex]` | show, or set, which LLM writes the fixes for that PR (`H coder NNNN [who]`). Setting it by hand turns off the automatic switch for that PR. |
+
+## Start
+
+1. Run `H add SPEC`. If it exits 2 (`refused`), **stop**. Tell the user each reason verbatim.
+   - The helper refuses PRs that are not drafts, PRs without the `AIReview` label, and PRs
+     with no git-allow-push entry for the PR branch.
+   - If the allow-list entry is missing, give the exact command for the user to run in the
+     checkout: `git-allow-push --dir <checkout> --branch <branch> --remote <remote whose
+     push URL is github.com:<head owner>/<repo>>`. Start from a known clone of the target repo (ask the user for its path if needed).
+     Find the checkout with `git -C <clone> worktree list` and matching remote names with `H remotes DIR HEAD_OWNER/REPO --push`.
+     Do not add the entry yourself or edit `~/.claude/push_allow_list.jsonl`.
+   - The helper also refuses a PR that another live Claude session is already shepherding.
+     Tell the user which session has it. Never edit or delete another session's state file
+     in `~/.claude/shepherd/`.
+   - Never work around a refusal. For example, do not convert the PR to a draft or add the
+     label yourself.
+2. Ensure the loop exists:
+   - Run `H cron`. If the stored id is not in `CronList`, create the job with `CronCreate`
+     (cron `"7,37 * * * *"`, prompt `"/shepherd tick"`, recurring) and store it with
+     `H cron <id>`.
+   - One job serves every PR in the session.
+   - Recurring jobs expire after 7 days. Whenever a tick sees a job older than 6 days
+     (`epoch` in `H cron`), delete it and create a new one.
+3. Run a tick for this PR straight away, then report what you did and the next check time.
+
+## Tick
+
+For each PR whose state is `active`, run `H snapshot KEY`. Then work through the steps
+below in order. If another live session has claimed the PR, run
+`H set KEY stopped --note "Another live session owns this PR"` and move on.
+If a snapshot exits 1 with any other error, skip this PR for this tick. Ask if the error persists. Continue only with a successful, active snapshot.
+
+### 1. Gate
+
+- If `pr.errors` is non-empty, run `H set KEY stopped --note "<errors>"`, tell the user why,
+  and move on to the next PR.
+  - This catches a PR that has been closed, has been marked ready for review, or has lost
+    its `AIReview` label. The user may have done any of these on purpose.
+  - The exception is when the only error is that the checkout does not have the branch
+    checked out. The user may have switched branches for a moment, so **ask** instead of
+    stopping.
+- If `pr.local.dirty` is true, or `pr.local.relation` is `behind N`, `diverged` or
+  `unknown`, **ask** (see Questions).
+  - The user may be editing in that checkout, or may have pushed from elsewhere.
+  - Never stash, reset, rebase or check out over that work.
+  - The one exception is `unknown`: run `git -C DIR fetch REMOTE BRANCH` first and take a
+    new snapshot.
+- `pr.local.relation` of `rewritten (ours, unpushed)` is fine. It means our own rebase or
+  autosquash has not been pushed yet, so carry on with step 2.
+- If `pr.mergeable` is `CONFLICTING`, rebase now (step 4a) even if there is nothing else to
+  fix. If the rebase stops on a conflict, abort it and **ask**. Conflict resolution is the
+  user's call.
+
+### 2. Local reviews at the local head
+
+Let `LH` be `pr.local.local_head`. After every commit or rebase in steps 3 and 4a, run
+`H snapshot KEY` again before coming back here, so `LH`, `relation` and the goals describe
+the new head.
+
+For each of `claude` and `codex` in turn: if `goals.<kind>` is not `pass`, or its review was
+made at a different head than `LH`, run that review on the range `BASE..LH`.
+
+Both reviews always run, whichever LLM is the coder (step 3). The coder's own clean review
+is required as well as the other's.
+
+- To get `BASE`, take the merge-base of `LH` with the upstream base branch. Run a fetch of
+  `pr.base` from the remote that points at `pr.repo` first. Only fetch; never change the
+  base checkout. Use the fetched commit in `FETCH_HEAD` for the merge-base.
+- **claude**: start a *fresh* `Agent` (general-purpose).
+  - Give it only these: the checkout dir, the commit range, the PR title and the review
+    instructions below.
+  - Never give it earlier findings, your fixes, or your opinion. Anchoring defeats the
+    point of a clean review.
+- **codex**: write the same review instructions, with the range, to a file with the Write
+  tool, e.g. `SCRATCH/shepherd-OWNER-REPO-NNNN-review.txt`, and run this as its own Bash call:
+  `cd DIR && CODEX_THREAD=shepherd-OWNER-REPO-NNNN-review codex-session --new < SCRATCH/shepherd-OWNER-REPO-NNNN-review.txt`
+  - A file avoids shell quoting (the instructions contain apostrophes) and the push gate
+    (a prompt that mentions git and push is denied inline).
+  - OWNER-REPO-NNNN in the names (e.g. `ArduPilot-DevTools-1`) keeps PRs with the same
+    number in different repos apart.
+  - The named thread keeps the review from replacing the user's own `/codex` thread in
+    that directory.
+  - Run it in the background, and pick up the result when it finishes.
+  - The `/codex` command's rule of waiting for the user before applying anything does not
+    apply here: starting `/shepherd` authorised the fixes.
+- **Review instructions** for both reviewers:
+  - Review commits `BASE..LH` of the repo in `DIR` for correctness bugs, regressions,
+    missing edge cases, and violations of the project's conventions. For ArduPilot, those
+    include one commit per subsystem, parameter names of at most 16 characters, concise
+    comments, and no needless zero-initialisation of new/malloc memory.
+  - Do not modify files.
+  - Report each finding as `file:line`, severity (High/Medium/Low), a one-line description,
+    and whether it is actionable. End with exactly `VERDICT: CLEAN` or `VERDICT: ISSUES`.
+  - Put any scratch clones under `SCRATCH` (see the rules at the end), never in `/tmp`, and
+    never make partial clones.
+- The **coder** (`record.coder` in the snapshot, `claude` by default) judges every finding.
+  When the coder is codex, step 3 hands it the findings and it fixes or dismisses each
+  one; you still check its dismissals against the rules below.
+  - **Fix** the real ones.
+  - **Dismiss** a false positive only with a concrete reason that you can point to in the
+    code.
+  - **Ask** instead of dismissing when a High-severity correctness finding seems wrong to
+    you, or when the reviewers disagree on design.
+- The review **passes** if it reports nothing actionable, or if every actionable finding
+  was dismissed with a reason. Record the result using the reviewed snapshot's `pr.base`
+  for `REVIEWED_BRANCH`:
+  `H record KEY <kind> pass|fail --head LH --base REVIEWED_BRANCH --merge-base BASE --note "<n fixed, n dismissed: why>"`
+
+### 3. Fix
+
+**Who writes the fix.** `record.coder` is the coder, `claude` or `codex`. The helper switches it
+from claude to codex automatically after 4 fix rounds; `H bump` reports `"switched": true`
+when that happens. Changing which LLM writes the code usually breaks a deadlock in which one
+LLM keeps fixing and the other keeps finding new problems.
+
+- **coder = claude**: you make the edits yourself.
+- **coder = codex**: Codex makes the edits, and you do everything around them.
+  - Create a fresh detached worktree at `LH` under `SCRATCH` (call it `FIXDIR`).
+    Populate pinned submodules there when needed. Run the fixer and its tests there.
+  - Collect every actionable finding of this round: both local reviews, AP-Review, and the
+    relevant CI log tail. Give each one its `file:line` and the reviewer's text,
+    unfiltered and without your opinion of it.
+  - Write the prompt to a file with the Write tool, e.g. `SCRATCH/shepherd-OWNER-REPO-NNNN-fix.txt`,
+    and run Codex as its own background Bash call reading it on stdin:
+
+        cd FIXDIR && CODEX_THREAD=shepherd-OWNER-REPO-NNNN-fix codex-session --new < SCRATCH/shepherd-OWNER-REPO-NNNN-fix.txt
+
+    The prompt says "git" and "push", so the push gate denies it inline in the command,
+    heredocs included. Delete the file once the round is done.
+
+  - The prompt says:
+    - you are fixing review findings for branch BRANCH, commits `BASE..LH`, in the detached worktree
+      FIXDIR, followed by the findings;
+    - for each finding, either make the smallest correct fix by editing the working tree,
+      or dismiss it with a concrete reason that points at the code;
+    - follow the repo's conventions and keep comments concise; never reference local paths;
+    - you may build and run tests;
+    - do **not** run any git command that changes refs, the index or history (no commit,
+      add, rebase, reset, checkout, stash or push);
+    - end with one line per finding, `FIXED file:line …` or `DISMISSED file:line: reason`.
+  - Then inspect `git -C FIXDIR status`, `git -C FIXDIR diff` and any new files.
+    - Check that only files relevant to the findings changed.
+    - Check each `DISMISSED` against the rules in step 2. A dismissed High finding, or a
+      design disagreement, means **ask**.
+    - Do not rewrite Codex's code. If the diff is broken, or the build or tests fail, send
+      the failure back to the same Codex thread once:
+      `cd FIXDIR && CODEX_THREAD=shepherd-OWNER-REPO-NNNN-fix codex-session < FILE`, without `--new`, with
+      the prompt in a file as above. If it fails again, **ask**.
+    - Discard a failed round by removing only its temporary worktree.
+  - Build, test and commit the accepted changes in `FIXDIR` under the conventions below.
+    Take another snapshot. If the PR is still active, the original checkout is clean
+    on BRANCH at `LH`, and the gate in step 1 passes, fast-forward it with
+    `git -C DIR merge --ff-only <tested-commit>`. If any check or the merge fails,
+    preserve the worktree and **ask**. Remove it after a successful transfer.
+
+In both cases:
+
+- Make the smallest change that fixes the finding.
+- Follow the repo's commit conventions:
+  - For ArduPilot, put each subsystem in its own commit, prefixed `Subsystem: ...`.
+  - Prefer `--fixup` plus autosquash into the commit that introduced the bug when the
+    history is meant to be clean.
+  - Never add AI/Claude attribution trailers or session links.
+- Commit messages that mention the word "push" must go through `git commit -F FILE`, with
+  the file written by the Write tool. Otherwise the push gate denies the command.
+- Build or test the change with the narrowest thing that exercises it before you commit:
+  - for ardupilot, a `./waf` build of an affected board or SITL, plus the relevant
+    autotest when behaviour changed;
+  - for Python repos, their test suite or a flake8 run on the touched files.
+- Never use `--uds` for SITL.
+- After each batch of fixes, run `H bump KEY`.
+  - If it returns `"ask": true`, **ask**: the PR is not converging. That happens after 8
+    rounds, or 4 rounds after a late switch, so Codex always gets 4 rounds as coder.
+  - If it returns `"switched": true`, say so in the end-of-tick message. The next fix round
+    uses Codex.
+  - Also **ask** if the same finding comes back after it was fixed, unless the coder has
+    not yet switched. In that case run `H coder KEY codex` and let Codex try it.
+- Rebase (step 4a), take a new `H snapshot KEY`, then go back to step 2. Repeat at most 3 review→fix cycles in one
+  tick, then let the next tick continue.
+
+### 4a. Rebase before every update
+
+Rebase onto the latest `pr.base` branch of the remote that points at `pr.repo`. Identify the
+remote with `H remotes DIR OWNER/REPO` (using `pr.repo`).
+
+- Do this once your fixes are committed and before the local reviews of step 2. That way
+  the reviews, and the build, run on the commit that will actually be pushed.
+- Save `PRHEAD` from the pre-rebase snapshot's `pr.head` (full SHA).
+- Commands:
+  - `git -C DIR fetch <upstream> <base>`
+  - if `FETCH_HEAD..HEAD` contains fixup commits, run
+    `GIT_SEQUENCE_EDITOR=: git -C DIR rebase -i --autosquash FETCH_HEAD` even when
+    the fetched base is already an ancestor. Otherwise run `git -C DIR rebase FETCH_HEAD`.
+- On a conflict, run `git rebase --abort`, then **ask**.
+- After a rebase that moved anything, run `H rewritten KEY $(git -C DIR rev-parse HEAD) --from-head PRHEAD`.
+  The gate then knows the divergence from the PR head is ours. Rebuild before reviewing:
+  a rebase can break the build even when there are no conflicts.
+- Never push only to rebase. A rebase resets all four goals, so rebase only as part of an
+  update that is going out anyway. The one exception is a `CONFLICTING` PR.
+
+### 4. Push
+
+Immediately before pushing, run `H snapshot KEY` again. Require an active record and
+reapply step 1 to the fresh snapshot. Proceed only if the local head still equals the
+reviewed `LH`, both local reviews pass at `LH`, and the fresh relation is `ahead N` or
+`rewritten (ours, unpushed)`. Push as a standalone Bash command.
+
+- Push the reviewed commit itself, `LH` as a full sha, not the branch name. A commit
+  added to the branch after the reviews then can't go out unreviewed. If
+  `git -C DIR rev-parse BRANCH` is no longer `LH`, go back to step 1 instead.
+- After a rebase, which is almost every time, force with a lease pinned to the PR head
+  saved before the rebase (`record.rewritten_from`, full SHA). If it differs from
+  the current snapshot's `pr.head`, stop and **ask**.
+
+      git -C DIR push --force-with-lease=BRANCH:PRHEAD REMOTE LH:refs/heads/BRANCH
+
+  A bare `--force-with-lease` checks the remote-tracking ref, which a background fetch
+  may have moved on, so it could overwrite a push that arrived after the snapshot.
+
+- Only if the rebase moved nothing and there are only new commits, a plain
+  `git -C DIR push REMOTE LH:refs/heads/BRANCH` will do.
+- The `push.default` setting does not matter, because the command names the remote and
+  branch explicitly.
+- If the claude-push-gate hook denies the push, **ask**: give the user the hook's message
+  and the git-allow-push command. Never try another form of push.
+- After a push, AP-Review re-reviews on its hourly sweep, and CI restarts. Both goals now
+  show `waiting`/`pending`, which is expected. Stop this PR's tick here.
+
+### 5. CI (only when the PR head equals `LH`)
+
+- `ci.overall == "fail"`:
+  - For a failing check whose `url` points to `pr.repo/actions/runs/<id>` on GitHub, read the
+    relevant tail of `gh run view <id> -R <pr.repo> --log-failed`. For an external check,
+    inspect the linked provider if available. If diagnosis or a rerun needs user access, **ask**.
+  - **Caused by the PR**: fix it (step 3).
+  - **Clearly infrastructure or flaky**, such as a runner lost, a network fetch failure, or
+    a timeout in an unrelated test: for an Actions run, re-run the failed jobs once per head with
+    `gh run rerun <id> -R <pr.repo> --failed`, and log it in the record with
+    `H set KEY active --note "rerun ..."`.
+  - **The second time on the same head, or unsure**: **ask**.
+- `pending`: nothing to do this tick.
+- `none` (the repo has no CI checks): the PR can never finish. Once the other three goals
+  pass, **ask** whether to stop here or wait for CI to be added.
+
+### 6. AP-Review (only when the PR head equals `LH`)
+
+- `goals.apreview` is `waiting`: nothing to do. The bot sweeps hourly.
+- `fail (COMMENT|REQUEST CHANGES)` at the current head:
+  - Read `apreview.body`. The full report link is in it if you need more detail.
+  - Judge each finding as in step 2. Fix the real ones, batched with any CI fixes, so that
+    one push serves both.
+  - If you would dismiss a finding, **ask**. A dismissal leaves the bot's verdict
+    unchanged, so the loop cannot finish without the user, who may want to reply on the
+    PR.
+  - Never post, edit or resolve PR comments or reviews yourself.
+
+### 7. Done
+
+When `goals.all_pass` is true:
+
+- run `H set KEY done --note "all four goals at <head>"`;
+- tell the user the PR is ready for them to mark ready-for-review. Never change the
+  draft state yourself;
+- use `PushNotification` if it is available.
+
+### End of tick
+
+- If no PR is `active` any more, delete the cron job and run `H cron none`.
+- End with **one short message**.
+  - When nothing changed, a single line is enough, e.g.
+    `shepherd: <PR> waiting on AP-Review (pushed <sha>, CI green)`.
+  - Otherwise, list what was fixed and pushed, and give any questions.
+
+## Questions — stop and ask
+
+Ask when something comes up that only the user can answer: a judgment call, a disagreement
+with a reviewer, a design change, a rebase with conflicts, a denied push, unknown local
+changes, repeated CI flakiness, or no convergence.
+
+1. Run `H set KEY blocked --question "<the question, self-contained, with file:line or PR
+   links>"`. This stops the loop **for that PR only**; others continue.
+2. Put the question prominently in the final message of the tick. Use `PushNotification`
+   if it is available, since the user may be away.
+3. Never guess an answer to keep the loop moving.
+
+The user answers with `/shepherd resume NNNN <answer>`.
+
+## Rules that always apply
+
+- **Draft PRs with the AIReview label only.** The helper enforces this at start and on every
+  tick.
+- **Pushes** must be standalone commands to an allow-listed target. Never touch
+  `~/.claude/push_allow_list.jsonl`.
+- **Never do these outward-facing actions:**
+  - post PR comments or reviews;
+  - edit the PR title or description;
+  - change labels or draft state;
+  - request reviewers;
+  - merge.
+  The only GitHub-side actions allowed are the push in step 4 and the one CI re-run in
+  step 5.
+- **Bulk data:** never put bulk working data under `/tmp`, which may be RAM. Use `SCRATCH`:
+  the directory in `$SHEPHERD_SCRATCH` if it is set, else `~/.cache/shepherd`. Create it if
+  needed, and remove what you put there afterwards.
+- **What may appear in commits:** never reference local directory layouts in commits or
+  code.
