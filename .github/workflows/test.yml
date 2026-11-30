@@ -1,0 +1,32 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: push gate tests
+        run: python3 Shepherd/push-gate/test-claude-push-gate.py
+
+      - name: Python syntax
+        run: |
+          python3 -m py_compile Shepherd/shepherd.py Shepherd/push-gate/claude-push-gate \
+            Shepherd/push-gate/git-allow-push PR_Status/pr_status.py PR_Status/ci_status.py \
+            claude/cost/claude-usage codex/codex-usage
+
+      - name: shell syntax
+        # bash -n takes one script; the rest would be its arguments
+        run: for f in Shepherd/codex-session codex/claude/scripts/claude-session; do bash -n "$f"; done
