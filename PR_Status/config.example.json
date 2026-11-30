@@ -1,0 +1,32 @@
+{
+    "github_user": "",
+    "searches": [
+        "author:{user}"
+    ],
+    "include_repos": [],
+    "exclude_repos": [],
+    "ignore_users": [
+        "github-actions",
+        "dependabot",
+        "codecov",
+        "copilot-pull-request-reviewer"
+    ],
+    "ignore_bots": true,
+    "reset_on": [
+        "activity",
+        "ci_failure",
+        "branch_ci_failure",
+        "review_decision",
+        "conflict",
+        "apreview"
+    ],
+    "output": "pr_status.html",
+    "title": "",
+    "refresh_seconds": 300,
+    "stale_minutes": 60,
+    "token_file": "",
+    "page_size": 25,
+    "apreview": null,
+    "ci_status": "",
+    "devcall": {}
+}
