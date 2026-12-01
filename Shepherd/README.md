@@ -76,6 +76,17 @@ asks when only you can decide, for example:
 
 The other PRs keep going.
 
+Each tick, and `/shepherd status`, first checks GitHub for this session's PRs, and
+marks one you have merged as `merged`, or closed as `stopped`, so you never need to
+stop a PR after merging it. Even a single blocked PR keeps the loop running at a
+cost of one tick every 30 minutes. Stopping a blocked PR ends the loop only when
+no other PR is active or blocked. The sweep still checks stopped and done PRs on
+every remaining tick and whenever you run `/shepherd status`, and reports any
+GitHub lookup failures. If an active or blocked PR has no loop, status restarts it.
+When a tick or status check finds no active or blocked PRs left, it removes
+the loop. A session with only done or stopped PRs has no loop, so their merges are
+noticed at the next `/shepherd status`; the PR_Status page drops merged PRs anyway.
+
 ## Who writes the fixes
 
 Both LLMs always review. The coder is the one that edits the code:
