@@ -3,13 +3,15 @@
 State and status helper for the /shepherd skill.
 
 State lives in ~/.claude/shepherd/<session id>.json so it survives compaction but is
-private to one Claude session. Every subcommand prints JSON except `status`.
+private to one Claude session. Commands print JSON. `status` prints a table unless run with
+`--all --json`.
 
   shepherd.py remotes DIR OWNER/REPO [--push]   matching fetch or push remotes
   shepherd.py resolve SPEC         PR facts + where to work + why it can't be shepherded
   shepherd.py add SPEC             resolve, refuse on errors, start tracking
   shepherd.py snapshot KEY         everything a tick needs for one tracked PR
   shepherd.py status [--all]       markdown table of tracked PRs (this session, or every live one)
+  shepherd.py status --all --json  the same, as JSON (for the PR_Status page)
   shepherd.py record KEY claude|codex pass|fail --head SHA --base BRANCH --merge-base SHA [--note TEXT]
   shepherd.py set KEY STATE [--question TEXT] [--note TEXT]
   shepherd.py bump KEY             count one more fix round, print the total
@@ -24,11 +26,13 @@ when it is unambiguous among tracked PRs.
 '''
 
 import argparse
+import datetime
 import fcntl
 import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -36,7 +40,8 @@ import time
 from urllib.parse import urlsplit
 
 SESSION = os.environ.get('CLAUDE_CODE_SESSION_ID')
-CONFIG_DIR = os.path.abspath(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or '~/.claude'))
+DEFAULT_CONFIG_DIR = os.path.expanduser('~/.claude')
+CONFIG_DIR = os.path.abspath(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or DEFAULT_CONFIG_DIR))
 STATE_DIR = os.path.expanduser('~/.claude/shepherd')
 STATE_FILE = os.path.join(STATE_DIR, f'{SESSION}.json')
 LOCK_FILE = os.path.join(STATE_DIR, '.lock')
@@ -132,7 +137,7 @@ def alive(pid):
 
 
 def transcript(sid, st):
-    roots = [st['config_dir']] if st.get('config_dir') else dict.fromkeys((CONFIG_DIR, os.path.expanduser('~/.claude')))
+    roots = [st['config_dir']] if st.get('config_dir') else dict.fromkeys((CONFIG_DIR, DEFAULT_CONFIG_DIR))
     for root in roots:
         t = glob.glob(f'{glob.escape(root)}/projects/*/{glob.escape(sid)}.jsonl')
         if t:
@@ -174,6 +179,115 @@ def session_label(sid, st):
     except (OSError, ValueError):
         pass
     return os.path.basename(os.path.dirname(t))
+
+
+def transcript_cache_dir():
+    root = os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache')
+    return os.path.join(root, 'shepherd', 'transcripts')
+
+
+def prune_transcript_cache():
+    cutoff = time.time() - 30 * 86400
+    for path in glob.iglob(os.path.join(glob.escape(transcript_cache_dir()), '*.jsonl.json')):
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def transcript_metadata(path):
+    fields = {'custom-title': 'customTitle', 'ai-title': 'aiTitle', 'bridge-session': 'bridgeSessionId'}
+    markers = tuple(json.dumps(k).encode() for k in fields)
+    directory = transcript_cache_dir()
+    cache = os.path.join(directory, os.path.basename(path) + '.json')
+    meta = {}
+    with open(path, 'rb') as f:
+        stat = os.fstat(f.fileno())
+        identity = [stat.st_dev, stat.st_ino]
+        try:
+            with open(cache) as saved:
+                entry = json.load(saved)
+            offset = entry['offset']
+            if (entry['file'] == identity and isinstance(offset, int) and 0 <= offset <= stat.st_size
+                    and isinstance(entry['meta'], dict)
+                    and (offset < stat.st_size or entry['mtime'] == stat.st_mtime_ns)):
+                meta = entry['meta']
+                if offset == stat.st_size:
+                    return meta
+                f.seek(offset)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+        partial = 0
+        for line in f:
+            # Revisit an unfinished record after the writer appends its newline.
+            if not line.endswith(b'\n'):
+                partial = len(line)
+                break
+            if ('cwd' in meta or b'"cwd"' not in line) and not any(k in line for k in markers):
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            cwd = d.get('cwd')
+            if 'cwd' not in meta and isinstance(cwd, str) and cwd:
+                meta['cwd'] = cwd
+            kind = d.get('type')
+            if isinstance(kind, str) and kind in fields:
+                meta[kind] = d.get(fields[kind])
+        offset = f.tell() - partial
+
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        saved = tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False)
+        try:
+            with saved:
+                json.dump(dict(file=identity, offset=offset, mtime=stat.st_mtime_ns, meta=meta), saved)
+            os.replace(saved.name, cache)
+        except BaseException:
+            os.unlink(saved.name)
+            raise
+    except OSError:
+        pass
+    return meta
+
+
+def session_where(sid, st, live):
+    '''what the user needs to find a session: title, Emacs buffer, terminal, directory, web link'''
+    t = transcript(sid, st)
+    cfg = st.get('config_dir')
+    if not cfg and t:
+        cfg = os.path.dirname(os.path.dirname(os.path.dirname(t)))
+    env = 'env -u CLAUDE_CONFIG_DIR '
+    if cfg and cfg != DEFAULT_CONFIG_DIR:
+        env = f'CLAUDE_CONFIG_DIR={shlex.quote(cfg)} '
+    w = {'id': sid, 'buffer': st.get('label'), 'title': None, 'cwd': None, 'tty': None, 'web': None,
+         'resume': f'{env}claude --resume {shlex.quote(sid)}'}
+    if live and st.get('pid'):
+        tty = run('ps', '-o', 'tty=', '-p', str(st['pid']))
+        w['tty'] = tty if tty and tty != '?' else None
+    if not t:
+        return w
+
+    try:
+        meta = transcript_metadata(t)
+    except OSError:
+        return w
+    cwd = meta.get('cwd')
+    if isinstance(cwd, str) and cwd:
+        home = os.path.expanduser('~').rstrip('/') + '/'
+        w['resume'] = f'cd {shlex.quote(cwd)} && ' + w['resume']
+        w['cwd'] = ('~' if cwd + '/' == home else
+                    '~/' + cwd[len(home):] if cwd.startswith(home) else cwd)
+    w['title'] = meta.get('custom-title') or meta.get('ai-title')
+    bridge = meta.get('bridge-session')
+    if isinstance(bridge, str) and bridge.startswith('cse_'):
+        w['web'] = 'https://claude.ai/code/session_' + bridge[4:]
+    return w
 
 
 def all_sessions():
@@ -597,7 +711,9 @@ def cmd_snapshot(a):
         die(f'{key} was removed during snapshot')
     if cur['state'] in ('active', 'blocked'):
         check_claim(key, info.get('local') or cur)
-    cur.update(last_check=now(), last_goals=g, last_head=info['head'])
+    checked = datetime.datetime.now().astimezone()
+    cur.update(last_check=checked.strftime('%Y-%m-%d %H:%M'), last_check_iso=checked.isoformat(timespec='seconds'),
+               last_goals=g, last_head=info['head'])
     if 'rewritten' not in rec and rewrite == (cur.get('rewritten'), cur.get('rewritten_from')):
         cur.pop('rewritten', None)
         cur.pop('rewritten_from', None)
@@ -605,7 +721,8 @@ def cmd_snapshot(a):
     print(json.dumps({'key': key, 'record': cur, 'pr': info, 'goals': g, 'apreview': ap, 'ci': c}, indent=1))
 
 
-def pr_row(key, rec, cached, notes, tag=''):
+def pr_data(key, rec, cached, notes, tag=''):
+    '''one tracked PR's status, live unless cached'''
     g, head = rec.get('last_goals') or {}, rec.get('last_head') or ''
     if not cached and rec['state'] in ('active', 'blocked', 'candidate'):
         try:
@@ -623,20 +740,31 @@ def pr_row(key, rec, cached, notes, tag=''):
                              + (' (dirty)' if info['local']['dirty'] else ''))
         except Die as e:
             notes.append(f'{tag}{key}: live lookup failed ({e}), showing last check')
-    if rec.get('question'):
-        notes.append(f'{tag}{key} QUESTION: {rec["question"]}')
-    elif rec.get('log'):
-        notes.append(f'{tag}{key} last: {rec["log"][-1]}')
-    return (f'[{key}]({rec["url"]}) | {rec["state"]} | {head[:10]} | {g.get("claude", "?")} | '
-            f'{g.get("codex", "?")} | {g.get("apreview", "?")} | {g.get("ci", "?")} | {g.get("merge", "?")} | '
-            f'{rec.get("rounds", 0)} {rec.get("coder", "claude")} | '
-            f'{rec.get("last_check", "-")} |')
+    return {'key': key, 'url': rec['url'], 'title': rec.get('title', ''), 'state': rec['state'],
+            'head': head[:10], 'goals': {k: g.get(k, '?') for k in ('claude', 'codex', 'apreview', 'ci', 'merge')},
+            'rounds': rec.get('rounds', 0), 'coder': rec.get('coder', 'claude'),
+            'last_check': rec.get('last_check'), 'question': rec.get('question'),
+            'last': rec['log'][-1] if rec.get('log') else None}
+
+
+def pr_row(key, rec, cached, notes, tag=''):
+    d = pr_data(key, rec, cached, notes, tag)
+    if d['question']:
+        notes.append(f'{tag}{key} QUESTION: {d["question"]}')
+    elif d['last']:
+        notes.append(f'{tag}{key} last: {d["last"]}')
+    g = d['goals']
+    return (f'[{key}]({d["url"]}) | {d["state"]} | {d["head"]} | {g["claude"]} | {g["codex"]} | '
+            f'{g["apreview"]} | {g["ci"]} | {g["merge"]} | {d["rounds"]} {d["coder"]} | '
+            f'{d["last_check"] or "-"} |')
 
 
 COLS = 'PR | state | head | claude | codex | AP-Review | CI | merge | rounds | last check |'
 
 
 def cmd_status(a):
+    if a.json and not a.all:
+        die('--json needs --all')
     if a.all:
         return status_all(a)
     st = load()
@@ -657,7 +785,9 @@ def cmd_status(a):
 
 
 def status_all(a):
-    rows, notes, hidden = [], [], 0
+    if a.json:
+        prune_transcript_cache()
+    rows, notes, hidden, data = [], [], 0, []
     for sid, st in all_sessions():
         prs = st.get('prs') or {}
         if not prs:
@@ -669,6 +799,7 @@ def status_all(a):
             continue
         if not current and not a.done:
             continue
+        where = session_where(sid, st, live) if a.json else None
         flags = ', '.join(f for f in ('this session' if sid == SESSION else '',
                                      'loop' if st.get('cron') else 'no loop',
                                      '' if live else 'DEAD') if f)
@@ -678,7 +809,15 @@ def status_all(a):
                 if rec['state'] == 'active' and not st.get('cron') and live:
                     notes.append(f'[{lab}] {key}: WARNING active but its session has no loop job, so '
                                  'nothing will re-check it; run /shepherd resume in that session')
+                if a.json:
+                    d = pr_data(key, rec, a.cached or not live, notes, f'[{lab}] ')
+                    d['last_check'] = rec.get('last_check_iso')
+                    data.append(dict(d, session=lab, live=live, loop=bool(st.get('cron')), where=where))
+                    continue
                 rows.append(f'| {lab} [{flags}] | ' + pr_row(key, rec, a.cached or not live, notes, f'[{lab}] '))
+    if a.json:
+        print(json.dumps({'prs': data, 'notes': notes, 'hidden': hidden}, indent=1))
+        return
     # every open draft AIReview PR of mine that no live session is driving
     shown = {r.split('](', 1)[0].split('[')[-1] for r in rows}
     cands = []
@@ -831,6 +970,7 @@ def main():
     p.add_argument('--all', action='store_true', help='every live Claude session, not just this one')
     p.add_argument('--stale', action='store_true', help='with --all: include sessions no longer running')
     p.add_argument('--done', action='store_true', help='with --all: include done/stopped PRs')
+    p.add_argument('--json', action='store_true', help='with --all: JSON, without the unshepherded candidates')
     p = sub.add_parser('record')
     p.add_argument('key')
     p.add_argument('kind', choices=('claude', 'codex'))
