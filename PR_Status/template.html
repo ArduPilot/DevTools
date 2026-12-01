@@ -414,7 +414,7 @@ if (DATA.depends_failed)
   document.querySelector('header').append(el('span', {class: 'meta stale', title: 'see the cron log'},
                                              'dependency status unavailable'));
 
-// Shepherd tab: only while a live Claude session has a PR active or waiting on a question
+// Shepherd tab: only while a PR is being shepherded, waits on a question, or is done but still open
 const SHEP = DATA.shepherd || {prs: []};
 if (SHEP.failed)
   document.querySelector('header').append(el('span', {class: 'meta stale', title: 'see the cron log'},
@@ -426,7 +426,7 @@ function goalBadge(g) {
   const m = v.match(/^(\S+)\s*\((.*)\)$/);
   return m ? badge(m[1], cls, m[2]) : badge(v, cls);
 }
-const STATE_CLS = {active: 'info', blocked: 'warn'};
+const STATE_CLS = {active: 'info', blocked: 'warn', done: 'ok'};
 // one item per line: the questions put lists and options inline
 function tidy(t) {
   return String(t).replace(/([:.;)])\s+-\s+(?=\S)/g, '$1\n- ').replace(/\s+(Options?:|Choose:)\s*/g, '\n$1 ')
@@ -482,15 +482,17 @@ function fitClamps() {
   for (const [q, more] of clamps) more.hidden = q.classList.contains('clamp') && q.scrollHeight <= q.clientHeight + 1;
 }
 function showShepherd() {
-  // blocked first: they are waiting on you
-  const rows = SHEP.prs.slice().sort((a, b) => cmp(a.state !== 'blocked', b.state !== 'blocked') || cmp(a.key, b.key));
+  // blocked and done first: they are waiting on you
+  const ORDER = {blocked: 0, done: 1, active: 2};
+  const rows = SHEP.prs.slice().sort((a, b) => cmp(a.state in ORDER ? ORDER[a.state] : 3, b.state in ORDER ? ORDER[b.state] : 3) || cmp(a.key, b.key));
   clamps = [];
   document.getElementById('shrows').replaceChildren(...rows.flatMap(p => {
     const main = el('tr', {class: 'main'},
       el('td', {class: 'c-title'}, el('a', {href: p.url, target: '_blank', rel: 'noopener'}, p.key),
          el('div', {class: 'sub'}, p.title), el('div', {class: 'sha'}, p.head)),
       el('td', {}, p.session,
-         p.state === 'active' && !p.loop ? el('div', {class: 'why'}, 'no loop job') : null),
+         !p.loop && ['active', 'blocked'].includes(p.state) ? el('div', {class: 'why'},
+           'no loop job — run /shepherd status in this session to restart it') : null),
       el('td', {}, badge(p.state, STATE_CLS[p.state])),
       ['claude', 'codex', 'apreview', 'ci', 'merge'].map(k => el('td', {}, goalBadge((p.goals || {})[k]))),
       el('td', {class: 'num'}, String(p.rounds), el('div', {class: 'sub'}, p.coder)),
@@ -509,12 +511,16 @@ function showShepherd() {
       clamps.push([q, more]);
       body = [q, more];
     } else {
-      body = el('div', {class: 'q last'}, p.last || '');
+      body = p.state === 'done'
+        ? el('div', {class: 'q'}, el('b', {}, p.draft ? 'All four goals passed at this head: mark it ready for review.'
+                                                 : 'All four goals passed at this head; waiting to be merged.'))
+        : el('div', {class: 'q last'}, p.last || '');
     }
     return [main, el('tr', {class: 'detail'}, el('td', {colspan: 10}, body, findIt(p)))];
   }));
   const n = s => SHEP.prs.filter(p => p.state === s).length;
-  document.getElementById('shcounts').textContent = n('active') + ' active · ' + n('blocked') + ' blocked';
+  document.getElementById('shcounts').textContent =
+    n('active') + ' active · ' + n('blocked') + ' blocked · ' + n('done') + ' done';
 }
 const tabs = document.getElementById('tabs');
 function setTab(name) {
@@ -523,7 +529,7 @@ function setTab(name) {
   if (shep) fitClamps();
   for (const b of tabs.querySelectorAll('button')) b.setAttribute('aria-selected', String((b.dataset.tab === 'shepherd') === shep));
 }
-if (SHEP.prs.some(p => p.state === 'active' || p.state === 'blocked')) {
+if (SHEP.prs.some(p => ['active', 'blocked', 'done'].includes(p.state))) {
   // bad shepherd data must not stop the PR table being drawn
   try { showShepherd(); tabs.hidden = false; } catch (e) {
     console.error('shepherd tab:', e);
