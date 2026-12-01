@@ -25,11 +25,11 @@ unless run with `--all --json`.
 |---|---|
 | `NNNN`, `owner/repo#NNNN` or a PR URL (`https://github.com/ArduPilot/ardupilot/pull/34131`, any repo; the URL is the unambiguous form for multi-repo work) | **start**: see below. In `resume`/`stop`, a bare number, `owner/repo#NNNN` or the URL's `owner/repo#NNNN` all work. |
 | `help` | show the user the command list from this table and the four goals, briefly. Do nothing else. |
-| `status` (or nothing) | run `H status` and show its table verbatim. Add one line per blocked PR repeating its question. Do nothing else. |
-| `status all` | run `H status --all`, which shows every live Claude session's shepherded PRs, read-only, with a branch column. It also lists every open draft AIReview PR of the user's that no live session is driving, as `candidate` rows, with live AP-Review and CI status and what is needed before shepherd can start (usually a git-allow-push entry). Show the table verbatim and add the blocked questions. Pass `--stale` to include sessions that have exited, and `--done` to include finished or stopped PRs. Do nothing else; never act on another session's PR. |
+| `status` (or nothing) | run `H sweep`. If `H cron` lists any active or blocked PR and its stored id is not in `CronList`, recreate the loop as in Start step 2. If neither active nor blocked PRs remain and an id is stored, delete that job if present and run `H cron none`. Then run `H status` and show its table verbatim. List any PRs the sweep marked `unchecked` and say their GitHub lookup failed. Add one line per blocked PR repeating its question. Do nothing else. |
+| `status all` | run `H status --all`, which shows every live Claude session's shepherded PRs, read-only, with a branch column. It also lists every open draft AIReview PR of the user's that no live session is driving, as `candidate` rows, with live AP-Review and CI status and what is needed before shepherd can start (usually a git-allow-push entry). Show the table verbatim and add the blocked questions. Pass `--stale` to include sessions that have exited, and `--done` to include finished, merged or stopped PRs. Do nothing else; never act on another session's PR. |
 | `tick` | **tick**: the loop body, below. This is what the cron job sends. |
 | `resume NNNN [answer…]` | run `H set NNNN active` to confirm ownership, then apply the user's answer, make sure the loop exists, then run a tick for that PR now |
-| `stop NNNN` | `H set NNNN stopped --note "stopped by user"`. If no active PRs remain, delete the cron job and run `H cron none`. |
+| `stop NNNN` | `H set NNNN stopped --note "stopped by user"`. If no active or blocked PRs remain (`active_left` and `blocked_left` in its output), delete the cron job and run `H cron none`. |
 | `coder NNNN [claude\|codex]` | show, or set, which LLM writes the fixes for that PR (`H coder NNNN [who]`). Setting it by hand turns off the automatic switch for that PR. |
 
 ## Start
@@ -58,13 +58,20 @@ unless run with `--all --json`.
 
 ## Tick
 
-For each PR whose state is `active`, run `H snapshot KEY`. Then work through the steps
+Start every tick with `H sweep`. It marks this session's PRs that were merged on GitHub as
+`merged`, whatever their state, and those closed without merging as `stopped`, so the user
+never has to stop a PR they have merged. Mention any it changed, and any it lists as
+`unchecked` (GitHub lookup failed), in the end-of-tick message.
+
+Then, for each PR whose state is `active`, run `H snapshot KEY`. Then work through the steps
 below in order. If another live session has claimed the PR, run
 `H set KEY stopped --note "Another live session owns this PR"` and move on.
 If a snapshot exits 1 with any other error, skip this PR for this tick. Ask if the error persists. Continue only with a successful, active snapshot.
 
 ### 1. Gate
 
+- If `pr.errors` includes `PR is MERGED`, run `H set KEY merged --note "merged on GitHub"`,
+  tell the user, and move on to the next PR.
 - If `pr.errors` is non-empty, run `H set KEY stopped --note "<errors>"`, tell the user why,
   and move on to the next PR.
   - This catches a PR that has been closed, has been marked ready for review, or has lost
@@ -298,7 +305,9 @@ When `goals.all_pass` is true:
 
 ### End of tick
 
-- If no PR is `active` any more, delete the cron job and run `H cron none`.
+- If no PR is `active` or `blocked` any more (`H cron` lists both), delete the cron job and run
+  `H cron none`. A blocked PR keeps the loop going, so the sweep notices when the user
+  merges or closes it.
 - End with **one short message**.
   - When nothing changed, a single line is enough, e.g.
     `shepherd: <PR> waiting on AP-Review (pushed <sha>, CI green)`.
@@ -311,7 +320,8 @@ with a reviewer, a design change, a rebase with conflicts, a denied push, unknow
 changes, repeated CI flakiness, or no convergence.
 
 1. Run `H set KEY blocked --question "<the question, self-contained, with file:line or PR
-   links>"`. This stops the loop **for that PR only**; others continue.
+   links>"`. This stops the work on **that PR only**; others continue, and the sweep
+   still checks it each tick.
 2. Put the question prominently in the final message of the tick. Use `PushNotification`
    if it is available, since the user may be away.
 3. Never guess an answer to keep the loop moving.
