@@ -49,7 +49,7 @@ DEFAULTS = {
 
 PR_FIELDS = '''
 fragment pr on PullRequest {
-        id number title url state isDraft createdAt updatedAt mergeable reviewDecision headRefOid body
+        id number title url state isDraft createdAt updatedAt mergeable reviewDecision headRefOid baseRefName body
         repository { nameWithOwner isArchived }
         isCrossRepository headRefName headRepository { nameWithOwner }
         headRef { target { ... on Commit { statusCheckRollup { state } } } }
@@ -330,14 +330,20 @@ def fetch_apreview_comments(cfg, token, prs):
 
 
 def fetch_shepherd(cfg):
-    '''PRs that live Claude sessions are shepherding, from shepherd.py; None if it failed'''
+    '''Shepherd PR records from live and exited sessions, including done records, or None on failure'''
     try:
-        r = subprocess.run([sys.executable, cfg["shepherd"], "status", "--all", "--cached", "--json"],
+        # --done --stale: a finished PR waits on the user even after its session exits
+        r = subprocess.run([sys.executable, cfg["shepherd"], "status", "--all", "--cached", "--json",
+                            "--done", "--stale"],
                            capture_output=True, text=True, timeout=60)
         if r.returncode:
             raise ValueError((r.stdout + r.stderr).strip()[:300])
         prs = json.loads(r.stdout)["prs"]
         if not isinstance(prs, list) or not all(isinstance(p, dict) and isinstance(p.get("key"), str)
+                                                and isinstance(p.get("url"), str) and isinstance(p.get("state"), str)
+                                                and isinstance(p.get("head", ""), str)
+                                                and isinstance(p.get("last") or "", str)
+                                                and isinstance(p.get("updated", 0), (int, float))
                                                 and isinstance(p.get("goals"), dict) for p in prs):
             raise ValueError(f"unexpected reply: {r.stdout[:200]}")
         return prs
@@ -753,6 +759,26 @@ def main():
     if shepherd:
         # the URL has GitHub's own spelling of owner/repo, as the PR search does
         shepherd = [p for p in shepherd if repo_wanted(cfg, "/".join(str(p.get("url")).split("/")[3:5]))]
+        # per PR: a live session's running entry, else the latest record of any state from any
+        # session (done losing a tie), shown only if it is done at the open PR's current head and base
+        # and the PR has no conflict
+        draft = {p["url"]: p["draft"] for p in prs}
+        head = {pr["url"]: pr["headRefOid"] for pr in raw
+                if pr["state"] == "OPEN" and pr["mergeable"] != "CONFLICTING"}
+        base = {pr["url"]: pr["baseRefName"] for pr in raw}
+        rank = {"blocked": 2, "active": 1}
+
+        def order(p):
+            running = p["state"] in rank and bool(p.get("live"))
+            return (running, rank[p["state"]] if running else 0, 0 if running else p.get("updated") or 0,
+                    "" if running else (p.get("last") or "")[:16], p["state"] != "done")
+        best = {}
+        for p in shepherd:
+            if p["url"] not in best or order(p) > order(best[p["url"]]):
+                best[p["url"]] = p
+        shepherd = [dict(p, draft=draft.get(p["url"])) for p in best.values() if order(p)[0] or
+                    p["state"] == "done" and p.get("head") and head.get(p["url"], "").startswith(p["head"])
+                    and p.get("base") in (None, base.get(p["url"]))]  # None: recorded before bases were
     write_atomic(cfg["output"], render(cfg, prs, devcall, deps, shepherd), new_mode=0o600)
     write_atomic(known_path(cfg), json.dumps({"scope": search_scope(cfg), "prs": known}), private=True)
     if args.json:
