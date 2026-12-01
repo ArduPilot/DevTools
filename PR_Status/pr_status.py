@@ -44,6 +44,7 @@ DEFAULTS = {
     "apreview": None,
     "ci_status": "",
     "devcall": {},
+    "shepherd": "",
 }
 
 PR_FIELDS = '''
@@ -157,7 +158,7 @@ def load_config(path):
         cfg = dict(DEFAULTS, **json.load(f))
     # relative paths are relative to the config file
     base = os.path.dirname(os.path.abspath(path))
-    for k in ("output", "token_file"):
+    for k in ("output", "token_file", "shepherd"):
         if cfg[k]:
             cfg[k] = os.path.join(base, os.path.expanduser(cfg[k]))
     ar = cfg["apreview"]
@@ -326,6 +327,24 @@ def fetch_apreview_comments(cfg, token, prs):
             if node:
                 comments[pr_ids[node["id"]]] = node
     return comments
+
+
+def fetch_shepherd(cfg):
+    '''PRs that live Claude sessions are shepherding, from shepherd.py; None if it failed'''
+    try:
+        r = subprocess.run([sys.executable, cfg["shepherd"], "status", "--all", "--cached", "--json"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            raise ValueError((r.stdout + r.stderr).strip()[:300])
+        prs = json.loads(r.stdout)["prs"]
+        if not isinstance(prs, list) or not all(isinstance(p, dict) and isinstance(p.get("key"), str)
+                                                and isinstance(p.get("goals"), dict) for p in prs):
+            raise ValueError(f"unexpected reply: {r.stdout[:200]}")
+        return prs
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+        # not fatal: the page is written without the Shepherd tab
+        log(f"shepherd status failed: {e}")
+        return None
 
 
 def fetch_devcall(cfg):
@@ -650,7 +669,7 @@ def write_atomic(path, text, private=False, new_mode=0o666):
         raise
 
 
-def render(cfg, prs, devcall, deps):
+def render(cfg, prs, devcall, deps, shepherd):
     dc = cfg["devcall"] or {}
     data = {
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -666,6 +685,7 @@ def render(cfg, prs, devcall, deps):
             "failed": bool(dc) and devcall is None,
         },
         "depends_failed": deps is None,
+        "shepherd": {"prs": shepherd or [], "failed": shepherd is None},
     }
     # no '<' at all, so nothing in the data can end or confuse the script element
     blob = json.dumps(data).replace("<", "\\u003c")
@@ -729,7 +749,11 @@ def main():
     devcall = fetch_devcall(cfg)
     deps = fetch_deps(cfg, token, raw)
     prs = [summarise(cfg, pr, comments, devcall, deps) for pr in raw]
-    write_atomic(cfg["output"], render(cfg, prs, devcall, deps), new_mode=0o600)
+    shepherd = fetch_shepherd(cfg) if cfg["shepherd"] else []
+    if shepherd:
+        # the URL has GitHub's own spelling of owner/repo, as the PR search does
+        shepherd = [p for p in shepherd if repo_wanted(cfg, "/".join(str(p.get("url")).split("/")[3:5]))]
+    write_atomic(cfg["output"], render(cfg, prs, devcall, deps, shepherd), new_mode=0o600)
     write_atomic(known_path(cfg), json.dumps({"scope": search_scope(cfg), "prs": known}), private=True)
     if args.json:
         write_atomic(args.json, json.dumps(prs, indent=1), new_mode=0o600)

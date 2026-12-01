@@ -76,26 +76,58 @@ a:hover { text-decoration: underline; }
 .why { display: block; color: var(--changed); font-size: 11px; white-space: nowrap; }
 input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; }
 #empty { padding: 24px; color: var(--muted); }
+#tabs { display: flex; gap: 4px; }
+#tabs[hidden] { display: none; }
+#tabs button { font: inherit; font-size: 13px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--muted); cursor: pointer; }
+#tabs button[aria-selected="true"] { background: var(--head); color: var(--fg); font-weight: 600; }
+body.shep .prs-only, body:not(.shep) .shep-only { display: none; }
+#shrows tr.main td { border-bottom: 0; padding-bottom: 2px; }
+#shrows tr.detail td { padding-top: 0; padding-left: 24px; }
+#shrows tr.detail:hover, #shrows tr.main:hover { background: none; }
+.q { font-size: 13px; white-space: pre-line; max-width: 1100px; }
+.q.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.q.last { color: var(--muted); font-size: 12px; }
+.sha { font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); margin-top: 2px; }
+.find { font-size: 12px; color: var(--muted); margin-top: 3px; }
+.find b { color: var(--fg); font-weight: 600; }
+code.copy { font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg); background: var(--head);
+  border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; cursor: copy; white-space: nowrap; }
+code.copy.copied { border-color: var(--ok); }
+button.more { font: inherit; font-size: 12px; padding: 0; margin-top: 2px; border: 0; background: none;
+  color: var(--link); cursor: pointer; }
 </style>
 </head>
 <body>
 <header>
   <h1>@@TITLE@@</h1>
   <a id="cilink" target="_self" hidden>CI queue</a>
-  <span class="searchbox">
+  <nav id="tabs" role="tablist" hidden>
+    <button type="button" role="tab" data-tab="prs">PRs</button>
+    <button type="button" role="tab" data-tab="shepherd">Shepherd</button>
+  </nav>
+  <span class="searchbox prs-only">
     <input id="search" type="search" placeholder="Search title, repo, number, reviewer…  ( / )" autocomplete="off">
     <button id="clear" type="button" title="Clear the search (Esc)" aria-label="Clear the search" hidden>×</button>
   </span>
-  <label class="opt"><input type="checkbox" id="hidedone"> hide done</label>
-  <span class="meta" id="counts"></span>
+  <label class="opt prs-only"><input type="checkbox" id="hidedone"> hide done</label>
+  <span class="meta prs-only" id="counts"></span>
+  <span class="meta shep-only" id="shcounts"></span>
   <span class="meta" id="gen"></span>
 </header>
 <main>
-<table>
+<table class="prs-only">
   <thead><tr id="heads"></tr></thead>
   <tbody id="rows"></tbody>
 </table>
-<div id="empty" hidden>No PRs match.</div>
+<div id="empty" class="prs-only" hidden>No PRs match.</div>
+<table class="shep-only">
+  <thead><tr><th class="nosort">PR</th><th class="nosort" title="PR branch, or the Claude session if unknown">branch</th><th class="nosort">state</th>
+    <th class="nosort">claude</th><th class="nosort">codex</th><th class="nosort">AP-Review</th><th class="nosort">CI</th>
+    <th class="nosort">merge</th><th class="nosort num" title="fix rounds and who writes the fixes">rounds</th>
+    <th class="nosort">checked</th></tr></thead>
+  <tbody id="shrows"></tbody>
+</table>
 </main>
 <script id="prdata" type="application/json">@@DATA@@</script>
 <script>
@@ -371,7 +403,7 @@ search.addEventListener('input', () => {
 clear.addEventListener('click', () => { search.value = ''; search.dispatchEvent(new Event('input')); search.focus(); });
 hideDone.addEventListener('change', () => { prefs.hideDone = hideDone.checked; save(PREF_KEY, prefs); refresh(); });
 document.addEventListener('keydown', e => {
-  if (e.key === '/' && document.activeElement !== search) { e.preventDefault(); search.focus(); search.select(); }
+  if (e.key === '/' && document.activeElement !== search && !document.body.classList.contains('shep')) { e.preventDefault(); search.focus(); search.select(); }
   else if (e.key === 'Escape' && document.activeElement === search) { search.value = ''; search.dispatchEvent(new Event('input')); }
 });
 
@@ -382,11 +414,138 @@ if (DATA.depends_failed)
   document.querySelector('header').append(el('span', {class: 'meta stale', title: 'see the cron log'},
                                              'dependency status unavailable'));
 
+// Shepherd tab: only while a live Claude session has a PR active or waiting on a question
+const SHEP = DATA.shepherd || {prs: []};
+if (SHEP.failed)
+  document.querySelector('header').append(el('span', {class: 'meta stale', title: 'see the cron log'},
+                                             'shepherd status unavailable'));
+function goalBadge(g) {
+  const v = String(g || '?');
+  const cls = /^(pass|ok)/.test(v) ? 'ok' : /^(fail|conflict)/i.test(v) ? 'bad' : /^stale/.test(v) ? 'warn' :
+    /^(waiting|pending|todo)/.test(v) ? 'info' : '';
+  const m = v.match(/^(\S+)\s*\((.*)\)$/);
+  return m ? badge(m[1], cls, m[2]) : badge(v, cls);
+}
+const STATE_CLS = {active: 'info', blocked: 'warn'};
+// one item per line: the questions put lists and options inline
+function tidy(t) {
+  return String(t).replace(/([:.;)])\s+-\s+(?=\S)/g, '$1\n- ').replace(/\s+(Options?:|Choose:)\s*/g, '\n$1 ')
+    .replace(/\s+(\((?:[a-e]|[A-E])\))\s+/g, '\n$1 ');
+}
+// expanded questions stay open across the page's reloads
+const OPEN_KEY = 'prstatus.shepherd.open:' + location.pathname;
+// only questions still on the page, so the list doesn't grow
+function qid(p) {
+  let h = 0;
+  for (const ch of String(p.question)) h = (h * 31 + ch.charCodeAt(0)) | 0;
+  return p.key + ' ' + h;
+}
+const saved = load(OPEN_KEY, []);
+const opened = new Set((Array.isArray(saved) ? saved : []).filter(id => SHEP.prs.some(p => p.question && qid(p) === id)));
+save(OPEN_KEY, [...opened]);
+function copyCode(text) {
+  const c = el('code', {class: 'copy', title: 'click to copy', tabindex: 0, role: 'button'}, text);
+  const title = c.title;
+  let restoreTitle;
+  c.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); c.click(); } });
+  c.addEventListener('click', () => {
+    const done = () => { c.classList.add('copied'); setTimeout(() => c.classList.remove('copied'), 1000); };
+    const pick = () => {
+      getSelection().selectAllChildren(c);
+      c.title = 'selected: press Ctrl+C to copy';
+      clearTimeout(restoreTitle);
+      restoreTitle = setTimeout(() => { c.title = title; }, 2000);
+    };
+    if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, pick); else pick();
+  });
+  return c;
+}
+// what's needed to find the session and answer it
+function findIt(p) {
+  const w = p.where || {};
+  const sep = () => ' · ';
+  const bits = [];
+  if (w.title) bits.push(['session ', el('b', {}, w.title)]);
+  if (w.buffer) bits.push(['Emacs buffer ', copyCode(w.buffer)]);
+  if (w.tty) bits.push(w.tty);
+  if (w.cwd) bits.push(['in ', w.cwd]);
+  if (w.web) bits.push(el('a', {href: w.web, target: '_blank', rel: 'noopener',
+                                title: 'works while the session has Remote Control on'}, 'claude.ai'));
+  if (w.resume) bits.push(['if it has exited ', copyCode(w.resume)]);
+  const line = el('div', {class: 'find'}, 'Find it: ', bits.flatMap((b, i) => i ? [sep(), b] : [b]));
+  if (p.state !== 'blocked') return line;
+  return [line, el('div', {class: 'find'}, 'Answer there with ', copyCode('/shepherd resume ' + p.key + ' '))];
+}
+let clamps = [];
+// a "more" button only where the text is cut off; measurable only while the tab shows
+function fitClamps() {
+  for (const [q, more] of clamps) more.hidden = q.classList.contains('clamp') && q.scrollHeight <= q.clientHeight + 1;
+}
+function showShepherd() {
+  // blocked first: they are waiting on you
+  const rows = SHEP.prs.slice().sort((a, b) => cmp(a.state !== 'blocked', b.state !== 'blocked') || cmp(a.key, b.key));
+  clamps = [];
+  document.getElementById('shrows').replaceChildren(...rows.flatMap(p => {
+    const main = el('tr', {class: 'main'},
+      el('td', {class: 'c-title'}, el('a', {href: p.url, target: '_blank', rel: 'noopener'}, p.key),
+         el('div', {class: 'sub'}, p.title), el('div', {class: 'sha'}, p.head)),
+      el('td', {}, p.session,
+         p.state === 'active' && !p.loop ? el('div', {class: 'why'}, 'no loop job') : null),
+      el('td', {}, badge(p.state, STATE_CLS[p.state])),
+      ['claude', 'codex', 'apreview', 'ci', 'merge'].map(k => el('td', {}, goalBadge((p.goals || {})[k]))),
+      el('td', {class: 'num'}, String(p.rounds), el('div', {class: 'sub'}, p.coder)),
+      el('td', {class: 'c-time', title: p.last_check || ''}, ago(p.last_check)));
+    let body;
+    if (p.question) {
+      const id = qid(p);
+      const q = el('div', {class: 'q' + (opened.has(id) ? '' : ' clamp')}, el('b', {}, 'Question: '), tidy(p.question));
+      const more = el('button', {type: 'button', class: 'more', hidden: true}, opened.has(id) ? 'less' : 'more');
+      more.addEventListener('click', () => {
+        const open = q.classList.toggle('clamp') === false;
+        more.textContent = open ? 'less' : 'more';
+        if (open) opened.add(id); else opened.delete(id);
+        save(OPEN_KEY, [...opened]);
+      });
+      clamps.push([q, more]);
+      body = [q, more];
+    } else {
+      body = el('div', {class: 'q last'}, p.last || '');
+    }
+    return [main, el('tr', {class: 'detail'}, el('td', {colspan: 10}, body, findIt(p)))];
+  }));
+  const n = s => SHEP.prs.filter(p => p.state === s).length;
+  document.getElementById('shcounts').textContent = n('active') + ' active · ' + n('blocked') + ' blocked';
+}
+const tabs = document.getElementById('tabs');
+function setTab(name) {
+  const shep = name === 'shepherd' && !tabs.hidden;
+  document.body.classList.toggle('shep', shep);
+  if (shep) fitClamps();
+  for (const b of tabs.querySelectorAll('button')) b.setAttribute('aria-selected', String((b.dataset.tab === 'shepherd') === shep));
+}
+if (SHEP.prs.some(p => p.state === 'active' || p.state === 'blocked')) {
+  // bad shepherd data must not stop the PR table being drawn
+  try { showShepherd(); tabs.hidden = false; } catch (e) {
+    console.error('shepherd tab:', e);
+    document.querySelector('header').append(el('span', {class: 'meta stale'}, 'shepherd status unreadable'));
+  }
+}
+for (const b of tabs.querySelectorAll('button')) b.addEventListener('click', () => {
+  // the hash keeps the tab across the page's own reloads
+  history.replaceState(null, '', b.dataset.tab === 'shepherd' ? '#shepherd' : location.pathname + location.search);
+  tabFromHash();
+});
+function tabFromHash() {
+  setTab(location.hash === '#shepherd' ? 'shepherd' : 'prs');
+  fitHeader();
+}
+window.addEventListener('hashchange', tabFromHash);
+
 function fitHeader() {
   document.documentElement.style.setProperty('--head-h', document.querySelector('header').offsetHeight + 'px');
 }
-window.addEventListener('resize', fitHeader);
-fitHeader();
+window.addEventListener('resize', () => { fitHeader(); fitClamps(); });
+tabFromHash();
 refresh();
 showGenerated();
 setInterval(showGenerated, 60000);
