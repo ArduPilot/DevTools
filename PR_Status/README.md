@@ -15,11 +15,11 @@ Then add the cron line that `--init` prints, e.g.
 
 Options: `-c CONFIG`, `--init`, `-v`, `--json FILE` to dump the data.
 
-The config is the first that exists of: `-c`, `$PR_STATUS_CONFIG`, `$XDG_CONFIG_HOME/pr_status/config.json` (default `~/.config/...`), then `config.json` next to the script. Relative `output` and `token_file` paths are relative to the config file. `config.example.json` lists every key.
+The config is the first that exists of: `-c`, `$PR_STATUS_CONFIG`, `$XDG_CONFIG_HOME/pr_status/config.json` (default `~/.config/...`), then `config.json` next to the script. Relative `output`, `token_file` and `shepherd` paths are relative to the config file. `config.example.json` lists every key.
 
 GitHub's search sometimes leaves PRs out without reporting an error. The script remembers the PRs on the last page (in `.<page name>.known.json` next to the page), and looks up any that search missed directly, so they don't drop off the page.
 
-The script never changes the existing page if a fetch fails (the `devcall` and dependency lookups are the exceptions, see below). It exits non-zero, so cron mails you the error. A response that has data but also partial errors is not a failure: GitHub returns these when some PRs are hidden from the token, for example by an organization's 2FA policy. The errors are logged, and the page is written without the PRs that came back empty.
+The script never changes the existing page if a fetch fails (the `devcall`, dependency and `shepherd` lookups are the exceptions, see below). It exits non-zero, so cron mails you the error. A response that has data but also partial errors is not a failure: GitHub returns these when some PRs are hidden from the token, for example by an organization's 2FA policy. The errors are logged, and the page is written without the PRs that came back empty.
 
 ## Token
 
@@ -37,6 +37,7 @@ The script tries these in order: `$GH_TOKEN` / `$GITHUB_TOKEN`, then `token_file
 - The PR's branch is shown under its title and links to the branch on GitHub. It's shown as `owner:branch` when it's in a repo that belongs to neither the PR's repo nor its author, such as someone else's fork. It's included in the search.
 - For a PR from another repo, such as a fork, where CI ran on the branch, the CI column also shows a smaller "fork:" badge for the CI that ran on the branch there, e.g. on push. It links to that repo's Actions runs for the branch. The column sorts on the PR's own CI.
 - Click a column header to sort it. Type to search; all words must match. `/` focuses the search box, and Esc or the × button in the box clears it.
+- With `shepherd` set, a Shepherd tab appears while any PR is being shepherded, or is blocked waiting for your answer (see below). The URL fragment `#shepherd` selects that tab, including across reloads.
 - The page reloads itself every `refresh_seconds`. The "updated" time turns red after `stale_minutes`.
 
 ## config.json
@@ -56,6 +57,7 @@ The script tries these in order: `$GH_TOKEN` / `$GITHUB_TOKEN`, then `token_file
 | `title` | page title (default "`<user>` PR Status"). |
 | `refresh_seconds`, `stale_minutes`, `token_file`, `page_size` | as named. If GitHub returns 502s, lower `page_size`. |
 | `ci_status` | optional URL of a `ci_status.py` page to link to from the header. |
+| `shepherd` | optional path to the `/shepherd` skill's `shepherd.py` (in [`../Shepherd`](../Shepherd)). While a live Claude session has a PR active or blocked, the page gets a Shepherd tab listing those PRs (filtered by `include_repos` and `exclude_repos`), with each one's goals, fix rounds and pending question. Under each PR it shows how to find its session, so you can answer: the session's title, Emacs buffer (from claude-code.el), terminal, directory, a claude.ai link if the session has used Remote Control, and a `claude --resume <id>` command that uses the recorded profile and working directory. Blocked PRs also show the `/shepherd resume` command to answer with. Click any of these commands to copy it. Last-check ages appear once Shepherd records a check with a timezone offset. The data is from each session's last tick (`shepherd.py status --all --cached --json`), so it makes no GitHub calls. If it fails, the page is written without the tab, and the header says so. The tab puts session ids, terminal names, directories and question text in the page, so don't turn it on for a page you host publicly. |
 
 ## CI queue page
 
