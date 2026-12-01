@@ -18,7 +18,7 @@ ready is left to you.
 | File | What |
 |---|---|
 | `SKILL.md` | the skill: commands, the tick procedure, and when to stop and ask |
-| `shepherd.py` | state and status helper the skill calls for every fact (PR state, checkout, goals, rounds); prints JSON, except `status`, which prints a table |
+| `shepherd.py` | state and status helper the skill calls for every fact (PR state, checkout, goals, rounds); prints JSON by default. `status` prints a table unless run with `--all --json` |
 | `codex-session` | runs the Codex CLI with a thread per directory; shepherd uses it for Codex reviews and fixes |
 | [`push-gate/`](push-gate/) | `claude-push-gate` hook and `git-allow-push`: Claude may only push to branches you have allowed |
 
@@ -114,7 +114,19 @@ touch state when `CLAUDE_CODE_SESSION_ID` is unset. `add` takes a lock, so two
 sessions can't both claim the same PR, or two PRs from the same checkout and
 branch. `status all` labels each row with the PR's branch, falling back to
 `CLAUDE_BUFFER_NAME` (set by the claude-code.el Emacs package) and then the
-session's working directory.
+session's working directory. `status --all --json` gives the same rows as JSON
+without the candidates, plus where to find each session: its title, Emacs buffer,
+terminal, directory, claude.ai link and session id, read from its state and
+transcript. The resume command uses the recorded Claude profile and the first
+working directory in the transcript. It unsets `CLAUDE_CONFIG_DIR` for the default
+profile and sets it for a custom profile. JSON status leaves session state untouched
+and caches transcript metadata under `$XDG_CACHE_HOME/shepherd/transcripts`
+(default `~/.cache/shepherd/transcripts`) so refreshes read only new records.
+JSON status prunes cache entries last written more than 30 days ago.
+If the cache is unavailable, status reads the transcript directly.
+The JSON last-check time includes the recorded UTC offset and is null for checks
+made before Shepherd recorded offsets. With `--cached`, status makes no GitHub
+calls. The [PR_Status](../PR_Status) page uses it that way for its Shepherd tab.
 
 If the PR branch moves on GitHub after shepherd has rebased locally, shepherd
 asks before pushing. Its force-pushes use a lease pinned to the PR head it last

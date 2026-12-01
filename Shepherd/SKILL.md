@@ -16,8 +16,8 @@ Any new commit makes all four stale, so fix in batches and push as rarely as pos
 
 The helper `~/.claude/skills/shepherd/shepherd.py` (call it `H` below) owns the state,
 which is in `~/.claude/shepherd/$CLAUDE_CODE_SESSION_ID.json`. Use it for every fact it
-can give you, rather than re-deriving facts by hand. It prints JSON for everything except
-`status`.
+can give you, rather than re-deriving facts by hand. Commands print JSON. `status` prints a table
+unless run with `--all --json`.
 
 ## Dispatch on `$ARGUMENTS`
 
