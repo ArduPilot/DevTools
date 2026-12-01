@@ -76,6 +76,15 @@ asks when only you can decide, for example:
 
 The other PRs keep going.
 
+Each tick, and `/shepherd status`, first checks GitHub for this session's PRs, and
+marks one you have merged as `merged`, or closed as `stopped`, so you never need to
+stop a PR after merging it. The loop keeps running while any PR is active or
+blocked, and `/shepherd status` restarts it if it is missing, so that check still
+happens; this costs a tick every 30 minutes, so stop a blocked PR you no longer want
+watched. When a tick or status check finds no active or blocked PRs left, it removes
+the loop. A session with only done or stopped PRs has no loop, so their merges are
+noticed at the next `/shepherd status`; the PR_Status page drops merged PRs anyway.
+
 ## Who writes the fixes
 
 Both LLMs always review. The coder is the one that edits the code:

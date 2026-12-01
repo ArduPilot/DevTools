@@ -15,6 +15,7 @@ private to one Claude session. Commands print JSON. `status` prints a table unle
   shepherd.py record KEY claude|codex pass|fail --head SHA --base BRANCH --merge-base SHA [--note TEXT]
   shepherd.py set KEY STATE [--question TEXT] [--note TEXT]
   shepherd.py bump KEY             count one more fix round, print the total
+  shepherd.py sweep                mark this session's PRs that were merged or closed
   shepherd.py coder KEY [claude|codex]  show / set who writes the fixes
   shepherd.py rewritten KEY SHA --from-head PRHEAD    after our own rebase/autosquash: SHA is ours, not user work
   shepherd.py cron [ID]            show / store the loop's cron job id
@@ -51,7 +52,7 @@ BOT = 'AP-Review'
 AI_MARKER = 'AI-generated'
 VERDICT_LINE = re.compile(r'^\s*\**\s*Verdict\s*:\s*\**\s*(ACCEPT|APPROVE|COMMENT|REQUEST[\s_]+CHANGES)[\s*.]*$', re.I)
 REVIEWED_AT = re.compile(r'Reviewed at head `([0-9a-f]{7,40})`')
-STATES = ('active', 'blocked', 'done', 'stopped')
+STATES = ('active', 'blocked', 'done', 'merged', 'stopped')
 CODERS = ('claude', 'codex')
 SWITCH_ROUNDS = 4   # fix rounds before the coder switches from claude to codex
 LIMIT_ROUNDS = 8    # ask after this many, or SWITCH_ROUNDS after a late switch
@@ -82,6 +83,11 @@ def gh_json(*args):
 
 def now():
     return time.strftime('%Y-%m-%d %H:%M')
+
+
+def log_event(rec, text):
+    rec.setdefault('log', []).append(f'{now()} {text}')
+    rec['updated'] = time.time()  # orders records across sessions, unlike the minute-precision log
 
 
 # ---- state ----
@@ -678,7 +684,7 @@ def cmd_add(a):
     rec.setdefault('reviews', {})
     rec.setdefault('rounds', 0)
     rec.setdefault('coder', 'claude')
-    rec.setdefault('log', []).append(f'{now()} started at {info["head"][:10]}')
+    log_event(rec, f'started at {info["head"][:10]}')
     st['prs'][info['key']] = rec
     save(st)
     print(json.dumps({'added': info['key'], 'dir': rec['dir'], 'remote': rec['remote'],
@@ -741,7 +747,9 @@ def pr_data(key, rec, cached, notes, tag=''):
         except Die as e:
             notes.append(f'{tag}{key}: live lookup failed ({e}), showing last check')
     return {'key': key, 'url': rec['url'], 'title': rec.get('title', ''), 'state': rec['state'],
-            'head': head[:10], 'goals': {k: g.get(k, '?') for k in ('claude', 'codex', 'apreview', 'ci', 'merge')},
+            'head': head[:10], 'base': (rec.get('reviews', {}).get('claude') or {}).get('base'),
+            'updated': rec.get('updated', 0),
+            'goals': {k: g.get(k, '?') for k in ('claude', 'codex', 'apreview', 'ci', 'merge')},
             'rounds': rec.get('rounds', 0), 'coder': rec.get('coder', 'claude'),
             'last_check': rec.get('last_check'), 'question': rec.get('question'),
             'last': rec['log'][-1] if rec.get('log') else None}
@@ -862,8 +870,7 @@ def cmd_record(a):
         die('--merge-base must be the full reviewed merge-base SHA')
     rec.setdefault('reviews', {})[a.kind] = {
         'head': a.head, 'base': a.base, 'merge_base': a.merge_base, 'result': a.result, 'at': now(), 'note': a.note}
-    rec.setdefault('log', []).append(f'{now()} {a.kind} review {a.result} at {a.head[:10]}'
-                                     + (f': {a.note}' if a.note else ''))
+    log_event(rec, f'{a.kind} review {a.result} at {a.head[:10]}' + (f': {a.note}' if a.note else ''))
     save(st)
     print(json.dumps({'key': key, 'reviews': rec['reviews']}, indent=1))
 
@@ -877,10 +884,38 @@ def cmd_set(a):
         check_claim(key, rec)
     rec['state'] = a.state
     rec['question'] = a.question if a.state == 'blocked' else None
-    rec.setdefault('log', []).append(f'{now()} -> {a.state}' + (f': {a.note or a.question}' if (a.note or a.question) else ''))
+    log_event(rec, f'-> {a.state}' + (f': {a.note or a.question}' if (a.note or a.question) else ''))
     save(st)
     print(json.dumps({'key': key, 'state': a.state,
-                      'active_left': [k for k, r in st['prs'].items() if r['state'] == 'active']}, indent=1))
+                      'active_left': [k for k, r in st['prs'].items() if r['state'] == 'active'],
+                      'blocked_left': [k for k, r in st['prs'].items() if r['state'] == 'blocked']}, indent=1))
+
+
+def cmd_sweep(a):
+    # look up unlocked, as snapshot does, so other sessions don't wait on GitHub
+    sweepable = ('active', 'blocked', 'done', 'stopped')
+    found = {}
+    for key, rec in load()['prs'].items():
+        if rec['state'] in sweepable:
+            pr = gh_json('pr', 'view', str(rec['number']), '-R', rec['repo'], '--json', 'state')
+            found[key] = ((pr or {}).get('state'), rec['state'], len(rec.get('log', [])))
+    _lock = lock()
+    st = load()
+    changed = []
+    for key, rec in st['prs'].items():
+        gh_state, *seen = found.get(key, (None,))
+        new = {'MERGED': 'merged', 'CLOSED': 'stopped'}.get(gh_state)
+        # skip a record changed since the lookup, e.g. re-added after a reopen
+        if new and new != rec['state'] and seen == [rec['state'], len(rec.get('log', []))]:
+            note = 'merged on GitHub' if new == 'merged' else 'closed on GitHub without merging'
+            rec.update(state=new, question=None)
+            log_event(rec, f'-> {new}: {note}')
+            changed.append({'key': key, 'state': new})
+    if changed:
+        save(st)
+    print(json.dumps({'changed': changed, 'unchecked': [k for k, f in found.items() if not f[0]],
+                      'active': [k for k, r in st['prs'].items() if r['state'] == 'active'],
+                      'blocked': [k for k, r in st['prs'].items() if r['state'] == 'blocked']}, indent=1))
 
 
 def cmd_bump(a):
@@ -894,7 +929,7 @@ def cmd_bump(a):
     if switched:
         rec['coder'] = 'codex'
         rec['switched_at'] = rec['rounds']
-        rec.setdefault('log', []).append(f'{now()} {rec["rounds"]} rounds: coder switched to codex')
+        log_event(rec, f'{rec["rounds"]} rounds: coder switched to codex')
     save(st)
     limit = max(LIMIT_ROUNDS, rec.get('switched_at', 0) + SWITCH_ROUNDS)
     print(json.dumps({'key': key, 'rounds': rec['rounds'], 'coder': rec['coder'], 'switched': switched,
@@ -912,7 +947,7 @@ def cmd_coder(a):
             rec['switched_at'] = rec.get('rounds', 0)
         rec['coder'] = a.who
         rec['coder_fixed'] = True
-        rec.setdefault('log', []).append(f'{now()} coder set to {a.who}')
+        log_event(rec, f'coder set to {a.who}')
         save(st)
     print(json.dumps({'key': key, 'coder': rec.get('coder', 'claude'), 'rounds': rec.get('rounds', 0)}))
 
@@ -927,7 +962,7 @@ def cmd_rewritten(a):
         die('--from-head must be the full pre-rebase PR head SHA')
     st['prs'][key]['rewritten'] = a.sha
     st['prs'][key]['rewritten_from'] = a.from_head
-    st['prs'][key].setdefault('log', []).append(f'{now()} rewrote local branch to {a.sha[:10]} (unpushed)')
+    log_event(st['prs'][key], f'rewrote local branch to {a.sha[:10]} (unpushed)')
     save(st)
     print(json.dumps({'key': key, 'rewritten': a.sha}))
 
@@ -939,7 +974,8 @@ def cmd_cron(a):
         st['cron'] = None if a.id in ('', 'none') else {'id': a.id, 'created': now(), 'epoch': int(time.time())}
         save(st)
     print(json.dumps({'cron': st.get('cron'),
-                      'active': [k for k, r in st['prs'].items() if r['state'] == 'active']}))
+                      'active': [k for k, r in st['prs'].items() if r['state'] == 'active'],
+                      'blocked': [k for k, r in st['prs'].items() if r['state'] == 'blocked']}))
 
 
 def cmd_list(a):
@@ -969,7 +1005,7 @@ def main():
     p.add_argument('--cached', action='store_true', help='no live GitHub lookups')
     p.add_argument('--all', action='store_true', help='every live Claude session, not just this one')
     p.add_argument('--stale', action='store_true', help='with --all: include sessions no longer running')
-    p.add_argument('--done', action='store_true', help='with --all: include done/stopped PRs')
+    p.add_argument('--done', action='store_true', help='with --all: include done, merged and stopped PRs')
     p.add_argument('--json', action='store_true', help='with --all: JSON, without the unshepherded candidates')
     p = sub.add_parser('record')
     p.add_argument('key')
@@ -985,6 +1021,7 @@ def main():
     p.add_argument('--question')
     p.add_argument('--note')
     sub.add_parser('bump').add_argument('key')
+    sub.add_parser('sweep')
     p = sub.add_parser('coder')
     p.add_argument('key')
     p.add_argument('who', nargs='?', choices=CODERS)
