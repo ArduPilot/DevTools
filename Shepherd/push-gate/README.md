@@ -38,6 +38,7 @@ allowed pushes too.
 ## git-allow-push
 
     git-allow-push                    current repo and branch, default remote
+    git-allow-push DIR                the same, as if run after cd DIR
     git-allow-push -b pr-foo          pr-foo, in whichever worktree of this repo has it checked out
     git-allow-push -b pr-foo -r myfork --dir /path/to/checkout
     git-allow-push --list
