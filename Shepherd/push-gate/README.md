@@ -35,6 +35,28 @@ The `Monitor` tool runs shell commands too, so the hook checks both tools.
 Don't also add settings deny rules for `git push`, because those would block the
 allowed pushes too.
 
+## Codex
+
+From this directory, install a user-owned copy of the checker outside the checkout:
+
+    install -Dm755 claude-push-gate ~/.codex/hooks/shepherd-push-gate
+
+Install [hooks.json](hooks.json) as `$CODEX_HOME/hooks.json` (default
+`~/.codex/hooks.json`). If you already have hooks, append the two matcher groups to
+the corresponding event arrays. Start Codex and review and trust both entries in
+`/hooks`. Reinstall the checker after updating it. The Bash hooks share Claude's
+`~/.claude/push_allow_list.jsonl` and its pinned push URLs.
+
+`PreToolUse` denies unrecognized pushes and checks the active thread's PR,
+checkout, remote, destination branch and full reviewed SHA. `PermissionRequest`
+repeats the checks to approve an eligible escalation. Unrelated shell commands
+continue through normal approval. Codex denies pushes outside the owning Shepherd
+thread, even to listed branches. A missing checker blocks shell calls until the
+checker is restored or the hooks are disabled in `/hooks`. A rewrite requires a force-with-lease pinned to
+the observed PR head. Each push needs a successful Shepherd snapshot with both
+local reviews passing. If your global instructions reserve pushes for you, add
+an exception for this reviewed Shepherd push.
+
 ## git-allow-push
 
     git-allow-push                    current repo and branch, default remote

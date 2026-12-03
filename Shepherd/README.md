@@ -51,9 +51,9 @@ Requirements:
   default read-only sandbox Codex can review but can't write fixes;
 - Claude Code with cron jobs (`CronCreate`) for the 30-minute loop.
 
-Codex-hosted Shepherd uses the gate’s explicit `--shepherd` command for its reviewed push. The Claude hook only sees commands that Claude runs. Commands Codex runs while
-writing a fix are not checked; its prompt tells it not to push, commit or rebase,
-and Codex's own sandbox and approval settings are what enforce that.
+Codex-hosted Shepherd uses Bash hooks for the reviewed push. Install and trust both
+hooks using the [push gate instructions](push-gate/README.md#codex). An eligible
+push can then pass normal shell escalation without an interactive approval.
 
 Set `SHEPHERD_SCRATCH` to a directory on disk for scratch clones and prompt
 files. The default is `~/.cache/shepherd`; `/tmp` is avoided because it may be

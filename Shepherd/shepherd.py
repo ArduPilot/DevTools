@@ -92,6 +92,7 @@ def now():
 
 
 def log_event(rec, text):
+    rec.pop('push_head', None)  # a changed PR needs a fresh snapshot before its next push
     rec.setdefault('log', []).append(f'{now()} {text}')
     rec['updated'] = time.time()  # orders records across sessions, unlike the minute-precision log
 
@@ -758,6 +759,7 @@ def cmd_snapshot(a):
     st = load()
     key = find_key(st, a.key)
     rec = st['prs'][key]
+    original = rec.copy()
     info, pr = resolve(key)
     rewrite = (rec.get('rewritten'), rec.get('rewritten_from'))
     ours(rec, info)
@@ -781,6 +783,14 @@ def cmd_snapshot(a):
     if cur['state'] in ('active', 'blocked'):
         check_claim(key, info.get('local') or cur)
     checked = datetime.datetime.now().astimezone()
+    if HOST == 'codex':
+        loc = info.get('local') or {}
+        unchanged = cur == original
+        cur.pop('push_head', None)
+        if (cur['state'] == 'active' and not info['errors'] and loc.get('checked_out') and not loc['dirty']
+                and (loc['relation'].startswith('ahead ') or loc['relation'] == 'rewritten (ours, unpushed)')
+                and g['claude'] == g['codex'] == 'pass' and unchanged):
+            cur['push_head'] = loc['local_head']
     cur.update(last_check=checked.strftime('%Y-%m-%d %H:%M'), last_check_iso=checked.isoformat(timespec='seconds'),
                last_goals=g, last_head=info['head'])
     if 'rewritten' not in rec and rewrite == (cur.get('rewritten'), cur.get('rewritten_from')):

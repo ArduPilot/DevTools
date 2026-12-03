@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # tests for claude-push-gate (next to this script); runs a private copy against a scratch allow list
-from unittest.mock import patch
-import atexit, json, os, runpy, shutil, subprocess, sys, tempfile
+import atexit, json, os, shutil, subprocess, sys, tempfile
 
 # hermetic: no user or system git config (aliases, followTags, signing), a fixed identity
 os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
@@ -123,22 +122,51 @@ check('deny', gate(P, cwd=d), 'from a non-repo dir')
 check('allow', gate(f'git -C {R} push fork pr-foo', cwd=d), 'git -C from elsewhere')
 check('deny', gate('git push fork pr-foo^:refs/heads/pr-foo'), 'source is a revision expression')
 SHA = subprocess.run(['git', '-C', R, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
-# Exercise the Codex entry point with real config/allow-list checks and capture
-# the final argv without contacting any remote.
-shepherd_push = runpy.run_path(hook)['shepherd_push']
-with patch('os.execvp') as execute:
-    shepherd_push([R, 'fork', 'pr-foo', SHA, SHA])
-    execute.assert_called_once_with('git', ['git', '-C', R, 'push', '--no-follow-tags',
-                                   f'--force-with-lease=refs/heads/pr-foo:{SHA}', '--',
-                                   'fork', f'{SHA}:refs/heads/pr-foo'])
-    execute.reset_mock()
-    try:
-        shepherd_push([R, 'fork', 'master', SHA])
-    except SystemExit as e:
-        assert 'not allowed' in str(e)
-    else:
-        raise AssertionError('Codex gate accepted an unlisted branch')
-    execute.assert_not_called()
+# Exercise both native Codex events with a real checkout and an isolated HOME.
+codex_home_dir = os.path.join(d, 'codex-user')
+state_dir = os.path.join(codex_home_dir, '.claude', 'shepherd')
+os.makedirs(state_dir)
+record = dict(state='active', dir=R, remote='fork', branch='pr-foo', push_head=SHA,
+              reviews={k: dict(head=SHA, result='pass') for k in ('claude', 'codex')})
+
+def codex_case(cmd, want, sid='abc'):
+    for event in ('PreToolUse', 'PermissionRequest'):
+        inp = dict(hook_event_name=event, tool_name='Bash', cwd=B, session_id=sid,
+                   tool_input={'command': cmd})
+        with open(os.path.join(state_dir, 'codex-abc.json'), 'w') as f:
+            json.dump(dict(host='codex', session='codex-abc', prs={'owner/repo#1': record}), f)
+        out = subprocess.run([hook, '--codex', event], input=json.dumps(inp), capture_output=True,
+                             text=True, check=True, env=dict(os.environ, HOME=codex_home_dir))
+        result = 'none'
+        if out.stdout.strip():
+            decision = json.loads(out.stdout)['hookSpecificOutput']
+            assert decision['hookEventName'] == event
+            result = decision['permissionDecision'] if event == 'PreToolUse' else decision['decision']['behavior']
+        check(want, result, event + ' ' + cmd)
+
+prefix = f'git -C {R} push --no-follow-tags'
+ref = f'-- fork {SHA}:refs/heads/pr-foo'
+cmd = prefix + ' ' + ref
+codex_case(cmd, 'allow')
+codex_case('git status', 'none')
+codex_case(cmd, 'deny', sid='other')
+codex_case(cmd.replace('pr-foo', 'master'), 'deny')
+codex_case(cmd.replace(SHA, 'HEAD'), 'deny')
+codex_case(cmd + ' | tail -2', 'deny')
+codex_case(cmd + ' && true', 'deny')
+codex_case(prefix + ' --force ' + ref, 'deny')
+sh('git remote set-url --push fork /changed')
+codex_case(cmd, 'deny')
+sh('git remote set-url --push fork /nonexistent')
+record['reviews']['codex']['result'] = 'fail'
+codex_case(cmd, 'deny')
+record['reviews']['codex']['result'] = 'pass'
+record.update(rewritten_from=SHA, last_head=SHA)
+lease_cmd = prefix + f' --force-with-lease=refs/heads/pr-foo:{SHA} ' + ref
+codex_case(lease_cmd, 'allow')
+codex_case(cmd, 'deny')
+record['state'] = 'blocked'
+codex_case(lease_cmd, 'deny')
 
 check('allow', gate(f'git push --force-with-lease=pr-foo:{SHA} fork {SHA}:refs/heads/pr-foo'), 'exact commit to the branch')
 check('deny', gate(f'git push fork {SHA}:refs/heads/master'), 'exact commit to another branch')

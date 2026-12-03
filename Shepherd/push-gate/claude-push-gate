@@ -45,14 +45,18 @@ class NotStandalone(Exception):
     pass
 
 
-def decide(decision, reason):
+def decide(event, decision, reason):
     # the reason can quote the command or a remote URL: never echo credentials
     reason = redact_userinfo(reason)
     reason = re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^\s?]*)\?\S*', r'\1?***', reason)
-    print(json.dumps({'hookSpecificOutput': {
-        'hookEventName': 'PreToolUse',
-        'permissionDecision': decision,
-        'permissionDecisionReason': reason}}))
+    if event == 'PermissionRequest':
+        policy = {'behavior': decision}
+        if decision == 'deny':
+            policy['message'] = reason
+        output = {'decision': policy}
+    else:
+        output = {'permissionDecision': decision, 'permissionDecisionReason': reason}
+    print(json.dumps({'hookSpecificOutput': dict(output, hookEventName=event)}))
     sys.exit(0)
 
 
@@ -404,55 +408,91 @@ def check_allowed(d, remote, refspecs, opts, allow):
     return f'{remote}/{",".join(sorted(branches))} from {top}'
 
 
-def main():
+def check_shepherd(data, cmd, directory, remote, specs, opts):
+    """Only the owning Codex thread may send its reviewed SHA to this branch."""
+    sid = data.get('session_id')
+    if not isinstance(sid, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', sid):
+        raise Deny('missing Codex session identity')
+    if len(specs) != 1:
+        raise Deny('expected a single reviewed commit and destination')
+    match = re.fullmatch(r'([0-9a-f]{40}):refs/heads/(.+)', specs[0])
+    if not match:
+        raise Deny('name the full reviewed commit and destination branch')
+    head, branch = match.groups()
+    # Match the entire command, including options. No compound commands, pipes,
+    # shell expansions, unpinned force, or other actions share the approval.
+    words = ['git', '-C', directory, 'push', *opts, '--', remote, specs[0]]
+    if shlex.split(cmd) != words or remote.startswith('-'):
+        raise Deny('use a standalone git -C ABSOLUTE_DIR push with an explicit -- before the remote')
+    owner = 'codex-' + sid
+    path = os.path.expanduser(f'~/.claude/shepherd/{owner}.json')
+    try:
+        with open(path) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        raise Deny('no readable Shepherd state for this Codex session')
+    if st.get('session') != owner or st.get('host') != 'codex':
+        raise Deny('Shepherd session identity mismatch')
+    for rec in st['prs'].values():
+        if (rec.get('state') == 'active' and rec.get('dir') and os.path.realpath(rec['dir']) == directory
+                and (rec.get('remote'), rec.get('branch')) == (remote, branch)):
+            break
+    else:
+        raise Deny('this Codex session has no active claim for that checkout, remote and branch')
+    if rec.get('push_head') != head or not all(
+            (rec.get('reviews', {}).get(k) or {}).get('result') == 'pass' and
+            (rec['reviews'][k].get('head') == head) for k in ('claude', 'codex')):
+        raise Deny('take a successful Shepherd snapshot with both local reviews at this full commit')
+    if git(directory, 'symbolic-ref', '-q', 'HEAD') != 'refs/heads/' + branch or git(directory, 'rev-parse', 'HEAD') != head:
+        raise Deny('checkout moved since the reviewed snapshot')
+    expected = ['--no-follow-tags']
+    if rec.get('rewritten_from'):
+        previous = rec['rewritten_from']
+        if previous != rec.get('last_head') or not re.fullmatch(r'[0-9a-f]{40}', previous):
+            raise Deny('PR head changed since the rewrite')
+        expected.append(f'--force-with-lease=refs/heads/{branch}:{previous}')
+    if opts != expected:
+        raise Deny('expected push options: ' + ' '.join(expected))
+
+
+def main(event=None):
     try:
         data = json.load(sys.stdin)
     except ValueError:
+        if event:
+            decide(event, 'deny', 'invalid Codex hook input')
         return
-    # Monitor runs shell commands too
+    if event and (not isinstance(data, dict) or data.get('hook_event_name') != event or data.get('tool_name') != 'Bash'):
+        decide(event, 'deny', 'unexpected Codex hook event or tool')
     if not isinstance(data, dict) or data.get('tool_name') not in ('Bash', 'Monitor'):
         return
     ti = data.get('tool_input')
     cmd = ti.get('command') if isinstance(ti, dict) else None
     if not isinstance(cmd, str):
+        if event:
+            decide(event, 'deny', 'missing Codex shell command')
         return
     cwd = data.get('cwd') if isinstance(data.get('cwd'), str) else os.getcwd()
     try:
         if not suspicious(cmd, cwd):
             return
-        try:
-            d, remote, refspecs, opts = parse_push(cmd, cwd)
-        except (NotStandalone, ValueError) as e:
-            decide('deny', f'{GENERIC} [{e}]')
-        decide('allow', 'allow-listed push: ' + check_allowed(d, remote, refspecs, opts, load_allow()))
+        d, remote, refspecs, opts = parse_push(cmd, cwd)
+        if event:
+            check_shepherd(data, cmd, d, remote, refspecs, opts)
+        reason = check_allowed(d, remote, refspecs, opts, load_allow())
+        decide(event or 'PreToolUse', 'allow', 'allow-listed push: ' + reason)
+    except (NotStandalone, ValueError) as e:
+        decide(event or 'PreToolUse', 'deny', f'{GENERIC} [{e}]')
     except Deny as e:
-        decide('deny', str(e))
+        decide(event or 'PreToolUse', 'deny', str(e))
     except Exception as e:
-        decide('deny', f'claude-push-gate internal error on a possible push: {e!r}')
-
-
-def shepherd_push(args):
-    """Codex has no Claude Bash hook. Check and execute the same argument vector."""
-    if len(args) not in (4, 5):
-        sys.exit('usage: claude-push-gate --shepherd DIR REMOTE BRANCH HEAD [EXPECTED_REMOTE_HEAD]')
-    directory, remote, branch, head, *expected = args
-    if not all(re.fullmatch(r'[0-9a-f]{40}', sha) for sha in [head, *expected]):
-        sys.exit('expected full commit IDs')
-    if remote.startswith('-') or git(directory, 'check-ref-format', 'refs/heads/' + branch) is None:
-        sys.exit('invalid remote or branch')
-    spec = f'{head}:refs/heads/{branch}'
-    opts = ['--no-follow-tags']
-    if expected:
-        opts.append(f'--force-with-lease=refs/heads/{branch}:{expected[0]}')
-    try:
-        check_allowed(directory, remote, [spec], opts, load_allow())
-    except Deny as e:
-        sys.exit(redact_userinfo(str(e)))
-    os.execvp('git', ['git', '-C', directory, 'push', *opts, '--', remote, spec])
+        decide(event or 'PreToolUse', 'deny', f'push gate internal error: {e!r}')
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['--shepherd']:
-        shepherd_push(sys.argv[2:])
-    else:
+    if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] in (['--codex', 'PreToolUse'], ['--codex', 'PermissionRequest']):
+        main(sys.argv[2])
+    else:
+        sys.exit('usage: claude-push-gate [--codex PreToolUse|PermissionRequest]')

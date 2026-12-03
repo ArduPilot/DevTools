@@ -56,6 +56,39 @@ class HostTests(unittest.TestCase):
             self.writer.close()
             self.assertFalse(h.other_shepherds(self.key))
 
+    def test_only_clean_reviewed_snapshot_enables_push(self):
+        st = h.load()
+        rec = st['prs'][self.key]
+        rec['state'] = 'active'
+        h.save(st)
+        head = 'a' * 40
+        local = dict(dir=str(self.root), branch='fix', checked_out=True, dirty=False,
+                     relation='ahead 1', local_head=head)
+        info = dict(local=local, head='b' * 40, errors=[])
+        goals = dict(claude='pass', codex='pass')
+
+        def snapshot():
+            h.cmd_snapshot(Namespace(key=self.key))
+            return h.load()['prs'][self.key].get('push_head')
+
+        with patch.object(h, 'resolve', return_value=(info, {})), \
+                patch.object(h, 'goals', return_value=(goals, None, None)), \
+                patch.object(h, 'lock', return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(snapshot(), head)
+            local['dirty'] = True
+            self.assertIsNone(snapshot())
+            local['dirty'] = False
+            goals['codex'] = 'stale'
+            self.assertIsNone(snapshot())
+            goals['codex'] = 'pass'
+            info['errors'].append('PR is no longer a draft')
+            self.assertIsNone(snapshot())
+            info['errors'].clear()
+            self.assertEqual(snapshot(), head)
+            st = h.load()
+            h.log_event(st['prs'][self.key], 'review changed')
+            self.assertNotIn('push_head', st['prs'][self.key])
+
     def test_timer_lifecycle(self):
         active = False
         calls = []

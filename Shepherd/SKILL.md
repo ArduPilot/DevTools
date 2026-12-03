@@ -269,10 +269,15 @@ reviewed `LH`, both local reviews pass at `LH`, and the fresh relation is `ahead
   `git -C DIR push REMOTE LH:refs/heads/BRANCH` will do.
 - The `push.default` setting does not matter, because the command names the remote and
   branch explicitly.
-- In Codex, if the user's instructions reserve pushes for them, **ask** with the exact
-  reviewed push command and wait. Otherwise execute the push via
-  `claude-push-gate --shepherd DIR REMOTE BRANCH LH [PRHEAD]` (include PRHEAD for a
-  rewritten branch). This runs the shared allow-list and pinned URL checks.
+- In Codex use the installed and trusted Shepherd Bash hooks. For the reviewed push,
+  use the absolute checkout path and the following standalone command. For a rewrite,
+  insert `--force-with-lease=refs/heads/BRANCH:PRHEAD` immediately before `--`.
+
+      git -C DIR push --no-follow-tags -- REMOTE LH:refs/heads/BRANCH
+
+  The hooks check the owning thread, both reviews, the last snapshot and the shared
+  allow list. If the user's instructions reserve this push for them or the hooks
+  are unavailable, **ask** with the exact command.
 - If the push gate denies the push, **ask**: give the user the hook's message
   and the git-allow-push command. Never try another form of push.
 - After a push, AP-Review re-reviews on its hourly sweep, and CI restarts. Both goals now
