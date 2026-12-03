@@ -3,7 +3,7 @@
 State and status helper for the /shepherd skill.
 
 State lives in ~/.claude/shepherd/<session id>.json so it survives compaction but is
-private to one Claude session. Commands print JSON. `status` prints a table unless run with
+private to one Claude or Codex session. Commands print JSON. `status` prints a table unless run with
 `--all --json`.
 
   shepherd.py remotes DIR OWNER/REPO [--push]   matching fetch or push remotes
@@ -29,6 +29,7 @@ when it is unambiguous among tracked PRs.
 import argparse
 import datetime
 import fcntl
+import functools
 import glob
 import json
 import os
@@ -40,7 +41,12 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-SESSION = os.environ.get('CLAUDE_CODE_SESSION_ID')
+# A nested CLI may inherit both IDs. The skill explicitly selects its host.
+CODEX_ID = os.environ.get('CODEX_THREAD_ID') or os.environ.get('CODEX_SESSION_ID')
+CLAUDE_ID = os.environ.get('CLAUDE_CODE_SESSION_ID')
+HOST = os.environ.get('SHEPHERD_HOST') or ('claude' if CLAUDE_ID else 'codex')
+SESSION = ('codex-' + CODEX_ID if CODEX_ID else None) if HOST == 'codex' else CLAUDE_ID
+CODEX_HOME = os.path.abspath(os.path.expanduser(os.environ.get('CODEX_HOME') or '~/.codex'))
 DEFAULT_CONFIG_DIR = os.path.expanduser('~/.claude')
 CONFIG_DIR = os.path.abspath(os.path.expanduser(os.environ.get('CLAUDE_CONFIG_DIR') or DEFAULT_CONFIG_DIR))
 STATE_DIR = os.path.expanduser('~/.claude/shepherd')
@@ -94,8 +100,8 @@ def log_event(rec, text):
 
 def need_session():
     # without it every caller would share one state file and look like the same owner
-    if not SESSION:
-        die('CLAUDE_CODE_SESSION_ID is not set; run this from a Claude Code session')
+    if HOST not in CODERS or not SESSION or not re.fullmatch(r'[a-zA-Z0-9_-]+', SESSION):
+        die('run this from a Claude Code or Codex session with a session ID')
 
 
 def lock():
@@ -118,11 +124,17 @@ def load():
 
 def save(st):
     need_session()
-    st['config_dir'] = CONFIG_DIR
-    st['pid'] = int(os.environ.get('CLAUDE_PID') or 0) or None
-    st['pid_start'] = pid_start(st['pid']) if st['pid'] else None
-    # set by the claude-code.el Emacs package; status falls back to the session's cwd
-    st['label'] = os.environ.get('CLAUDE_BUFFER_NAME') or st.get('label')
+    st['host'] = HOST
+    if HOST == 'codex':
+        st['config_dir'] = CODEX_HOME
+        st.setdefault('cwd', os.getcwd())
+        st['label'] = os.environ.get('CODEX_BUFFER_NAME') or st.get('label')
+    else:
+        st['config_dir'] = CONFIG_DIR
+        st['pid'] = int(os.environ.get('CLAUDE_PID') or 0) or None
+        st['pid_start'] = pid_start(st['pid']) if st['pid'] else None
+        # set by the claude-code.el Emacs package; status falls back to the session's cwd
+        st['label'] = os.environ.get('CLAUDE_BUFFER_NAME') or st.get('label')
     with tempfile.NamedTemporaryFile(mode='w', dir=STATE_DIR, delete=False) as f:
         json.dump(st, f, indent=1)
     os.replace(f.name, STATE_FILE)
@@ -143,6 +155,10 @@ def alive(pid):
 
 
 def transcript(sid, st):
+    if st.get('host') == 'codex':
+        root = glob.escape(st['config_dir'])
+        matches = glob.glob(f"{root}/sessions/*/*/*/rollout-*-{glob.escape(sid.removeprefix('codex-'))}.jsonl")
+        return next(iter(matches), None)
     roots = [st['config_dir']] if st.get('config_dir') else dict.fromkeys((CONFIG_DIR, DEFAULT_CONFIG_DIR))
     for root in roots:
         t = glob.glob(f'{glob.escape(root)}/projects/*/{glob.escape(sid)}.jsonl')
@@ -152,6 +168,18 @@ def transcript(sid, st):
 
 
 def session_live(sid, st):
+    if st.get('host') == 'codex':
+        thread = sid.removeprefix('codex-')
+        path = os.path.join(st['config_dir'], 'thread-writer-locks', thread + '.lock')
+        try:
+            with open(path) as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
+        except OSError:
+            pass  # Older Codex versions only have a rollout.
     if st.get('pid'):
         if not alive(st['pid']):
             return False
@@ -169,6 +197,8 @@ def session_label(sid, st):
         return m.group(1) if m.group(2) == 'default' else f'{m.group(1)} ({m.group(2)})'
     if lab:
         return lab
+    if st.get('host') == 'codex':
+        return st.get('cwd') or sid
     t = transcript(sid, st)
     if not t:
         return sid[:8]
@@ -262,8 +292,41 @@ def transcript_metadata(path):
     return meta
 
 
+@functools.lru_cache(maxsize=None)
+def codex_titles(home):
+    """Read the append-only title index once per Codex home per status call."""
+    titles = {}
+    try:
+        with open(os.path.join(home, 'session_index.jsonl')) as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    titles[row['id']] = row['thread_name']
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return titles
+
+
 def session_where(sid, st, live):
     '''what the user needs to find a session: title, Emacs buffer, terminal, directory, web link'''
+    if st.get('host') == 'codex':
+        thread = sid.removeprefix('codex-')
+        cwd = st.get('cwd')
+        path = transcript(sid, st)
+        if path:
+            try:
+                with open(path) as f:
+                    meta = json.loads(f.readline())
+                if meta['type'] == 'session_meta' and isinstance(meta['payload']['cwd'], str):
+                    cwd = meta['payload']['cwd']
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        resume = shlex.join(['env', 'CODEX_HOME=' + st['config_dir'], 'codex', 'resume', thread])
+        return {'id': thread, 'buffer': st.get('label'), 'cwd': cwd,
+                'title': codex_titles(st['config_dir']).get(thread),
+                'tty': None, 'web': None, 'resume': f'cd {shlex.quote(cwd)} && {resume}' if cwd else resume}
     t = transcript(sid, st)
     cfg = st.get('config_dir')
     if not cfg and t:
@@ -311,7 +374,7 @@ def all_sessions():
 
 
 def other_shepherds(key, checkout=None):
-    '''live Claude sessions shepherding key elsewhere, or another PR
+    '''live sessions shepherding key elsewhere, or another PR
     working in the same checkout and branch (two PRs from one branch to different bases)'''
     out = []
     for sid, other in all_sessions():
@@ -331,7 +394,7 @@ def other_shepherds(key, checkout=None):
 def check_claim(key, rec):
     others = other_shepherds(key, (rec.get('dir'), rec.get('branch')))
     if others:
-        die(f'{key} is now being shepherded in a live Claude session: {others}')
+        die(f'{key} is now being shepherded in a live session: {others}')
 
 
 def find_key(st, key):
@@ -671,7 +734,7 @@ def cmd_add(a):
     loc = info['local'] or {}
     others = other_shepherds(info['key'], (loc.get('dir'), loc.get('branch')) if loc else None)
     if others:
-        info['errors'].append(f'already being shepherded in a live Claude session: {others}')
+        info['errors'].append(f'already being shepherded in a live session: {others}')
     if info['errors']:
         print(json.dumps({'refused': info['errors'], 'key': info['key']}, indent=1))
         sys.exit(2)
@@ -777,8 +840,9 @@ def cmd_status(a):
         return status_all(a)
     st = load()
     if not st['prs']:
+        command = '$shepherd' if HOST == 'codex' else '/shepherd'
         print(f'No PRs are being shepherded in this session ({SESSION}). '
-              'Use `/shepherd status all` for every session.')
+              f'Use `{command} status all` for every session.')
         return
     print(f'Loop cron job: {st.get("cron") or "none"}\n')
     print('| ' + COLS)
@@ -808,19 +872,20 @@ def status_all(a):
         if not current and not a.done:
             continue
         where = session_where(sid, st, live) if a.json else None
-        flags = ', '.join(f for f in ('this session' if sid == SESSION else '',
+        flags = ', '.join(f for f in (st.get('host', 'claude'), 'this session' if sid == SESSION else '',
                                      'loop' if st.get('cron') else 'no loop',
                                      '' if live else 'DEAD') if f)
         for key, rec in prs.items():
             if rec['state'] in ('active', 'blocked') or a.done:
                 lab = rec.get('branch') or session_label(sid, st)
                 if rec['state'] == 'active' and not st.get('cron') and live:
+                    command = '$shepherd' if st.get('host') == 'codex' else '/shepherd'
                     notes.append(f'[{lab}] {key}: WARNING active but its session has no loop job, so '
-                                 'nothing will re-check it; run /shepherd resume in that session')
+                                 f'nothing will re-check it; run {command} resume in that session')
                 if a.json:
                     d = pr_data(key, rec, a.cached or not live, notes, f'[{lab}] ')
                     d['last_check'] = rec.get('last_check_iso')
-                    data.append(dict(d, session=lab, live=live, loop=bool(st.get('cron')), where=where))
+                    data.append(dict(d, session=lab, host=st.get('host', 'claude'), live=live, loop=bool(st.get('cron')), where=where))
                     continue
                 rows.append(f'| {lab} [{flags}] | ' + pr_row(key, rec, a.cached or not live, notes, f'[{lab}] '))
     if a.json:
@@ -967,6 +1032,54 @@ def cmd_rewritten(a):
     print(json.dumps({'key': key, 'rewritten': a.sha}))
 
 
+def cmd_loop(a):
+    """Manage one user timer for the owning Codex thread."""
+    need_session()
+    if HOST != 'codex':
+        die('loop requires a Codex session')
+    unit = 'shepherd-' + SESSION
+    timer = unit + '.timer'
+    with lock():
+        reconcile_loop(a.action, unit, timer)
+
+
+def reconcile_loop(action, unit, timer):
+    st = load()
+    watching = any(r['state'] in ('active', 'blocked') for r in st['prs'].values())
+    try:
+        if action == 'fire' and watching and session_live(SESSION, st):
+            if st.get('session') != SESSION or st.get('host') != 'codex':
+                die('timer state does not belong to this Codex thread')
+            if not st.get('cron'):
+                st['cron'] = {'id': timer, 'created': now(), 'epoch': int(time.time())}
+                save(st)
+            subprocess.run(['codex', 'queue', '--thread', CODEX_ID, '--message', '$shepherd tick'], check=True)
+            return
+        status = subprocess.run(['systemctl', '--user', 'is-active', timer], stdout=subprocess.PIPE)
+        if status.returncode not in (0, 3, 4):  # inactive or unknown are normal before creation
+            status.check_returncode()
+        active = status.returncode == 0
+        if action == 'ensure' and watching:
+            if not active:
+                subprocess.run(['systemd-run', '--user', '--collect', '--unit', unit,
+                                '--on-calendar=*-*-* *:07,37:00', '--setenv=CODEX_HOME=' + CODEX_HOME,
+                                '--setenv=SHEPHERD_HOST=codex', '--setenv=CODEX_THREAD_ID=' + CODEX_ID,
+                                '--setenv=PATH=' + os.environ['PATH'], sys.executable,
+                                os.path.realpath(__file__), 'loop', 'fire'], check=True)
+            if not st.get('cron') or st['cron']['id'] != timer:
+                st['cron'] = {'id': timer, 'created': now(), 'epoch': int(time.time())}
+                save(st)
+        else:
+            if active:
+                subprocess.run(['systemctl', '--user', 'stop', timer], check=True)
+            if st.get('cron'):
+                st['cron'] = None
+                save(st)
+    except (OSError, subprocess.CalledProcessError) as e:
+        die(f'Codex loop failed: {e}')
+    print(json.dumps({'cron': st.get('cron')}))
+
+
 def cmd_cron(a):
     _lock = lock()
     st = load()
@@ -1003,7 +1116,7 @@ def main():
     sub.add_parser('snapshot').add_argument('key')
     p = sub.add_parser('status')
     p.add_argument('--cached', action='store_true', help='no live GitHub lookups')
-    p.add_argument('--all', action='store_true', help='every live Claude session, not just this one')
+    p.add_argument('--all', action='store_true', help='every live session, not just this one')
     p.add_argument('--stale', action='store_true', help='with --all: include sessions no longer running')
     p.add_argument('--done', action='store_true', help='with --all: include done, merged and stopped PRs')
     p.add_argument('--json', action='store_true', help='with --all: JSON, without the unshepherded candidates')
@@ -1029,6 +1142,7 @@ def main():
     p.add_argument('key')
     p.add_argument('sha')
     p.add_argument('--from-head', required=True)
+    sub.add_parser('loop').add_argument('action', choices=('ensure', 'fire'))
     sub.add_parser('cron').add_argument('id', nargs='?')
     sub.add_parser('list')
     sub.add_parser('remove').add_argument('key')

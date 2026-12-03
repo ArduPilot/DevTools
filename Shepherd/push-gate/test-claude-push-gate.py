@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # tests for claude-push-gate (next to this script); runs a private copy against a scratch allow list
-import atexit, json, os, shutil, subprocess, sys, tempfile
+from unittest.mock import patch
+import atexit, json, os, runpy, shutil, subprocess, sys, tempfile
 
 # hermetic: no user or system git config (aliases, followTags, signing), a fixed identity
 os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
@@ -122,6 +123,23 @@ check('deny', gate(P, cwd=d), 'from a non-repo dir')
 check('allow', gate(f'git -C {R} push fork pr-foo', cwd=d), 'git -C from elsewhere')
 check('deny', gate('git push fork pr-foo^:refs/heads/pr-foo'), 'source is a revision expression')
 SHA = subprocess.run(['git', '-C', R, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+# Exercise the Codex entry point with real config/allow-list checks and capture
+# the final argv without contacting any remote.
+shepherd_push = runpy.run_path(hook)['shepherd_push']
+with patch('os.execvp') as execute:
+    shepherd_push([R, 'fork', 'pr-foo', SHA, SHA])
+    execute.assert_called_once_with('git', ['git', '-C', R, 'push', '--no-follow-tags',
+                                   f'--force-with-lease=refs/heads/pr-foo:{SHA}', '--',
+                                   'fork', f'{SHA}:refs/heads/pr-foo'])
+    execute.reset_mock()
+    try:
+        shepherd_push([R, 'fork', 'master', SHA])
+    except SystemExit as e:
+        assert 'not allowed' in str(e)
+    else:
+        raise AssertionError('Codex gate accepted an unlisted branch')
+    execute.assert_not_called()
+
 check('allow', gate(f'git push --force-with-lease=pr-foo:{SHA} fork {SHA}:refs/heads/pr-foo'), 'exact commit to the branch')
 check('deny', gate(f'git push fork {SHA}:refs/heads/master'), 'exact commit to another branch')
 check('deny', gate(f'git push fork {SHA}'), 'commit without a destination')

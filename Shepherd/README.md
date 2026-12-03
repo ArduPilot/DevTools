@@ -1,6 +1,6 @@
 # /shepherd
 
-A Claude Code skill that takes one of your draft PRs to "ready for review" with
+A Claude Code and Codex skill that takes one of your draft PRs to "ready for review" with
 no supervision. It loops until a single head commit has all four of:
 
 1. a clean local Claude review (a fresh subagent with no prior context);
@@ -30,7 +30,19 @@ From this directory:
     ln -s $PWD/SKILL.md $PWD/shepherd.py ~/.claude/skills/shepherd/
     ln -s $PWD/codex-session ~/bin/
 
-then install the push gate as described in [`push-gate/README.md`](push-gate/README.md).
+For Codex, install the same skill:
+
+    mkdir -p ~/.agents/skills
+    ln -s "$PWD" ~/.agents/skills/shepherd
+
+In a fresh Codex terminal use `$shepherd status all`. Use the same arguments as
+`/shepherd` in Claude Code, including `resume`, `stop` and `coder`.
+The Codex host needs a signed-in Claude CLI for reviews and fixes, a Codex CLI
+with `codex queue --thread`, and a running systemd user manager. Its one
+transient timer per thread queues ticks at :07 and :37 and retires after the
+thread exits. Run `$shepherd status` after resuming to restore the timer.
+
+Then install the push gate as described in [`push-gate/README.md`](push-gate/README.md).
 
 Requirements:
 - `gh`, logged in;
@@ -39,7 +51,7 @@ Requirements:
   default read-only sandbox Codex can review but can't write fixes;
 - Claude Code with cron jobs (`CronCreate`) for the 30-minute loop.
 
-The push gate only sees commands that Claude runs. Commands Codex runs while
+Codex-hosted Shepherd uses the gate’s explicit `--shepherd` command for its reviewed push. The Claude hook only sees commands that Claude runs. Commands Codex runs while
 writing a fix are not checked; its prompt tells it not to push, commit or rebase,
 and Codex's own sandbox and approval settings are what enforce that.
 
@@ -65,7 +77,7 @@ RAM.
 The checkout is found from the allow list, so a session started in another repo
 still works in the right directory and branch.
 
-One cron job per session sends `/shepherd tick` at :07 and :37. A PR stops and
+One scheduled job per session sends `/shepherd tick` at :07 and :37. A PR stops and
 asks when only you can decide, for example:
 - a rebase conflict;
 - unknown local changes;
@@ -91,7 +103,7 @@ Both LLMs always review. The coder is the one that edits the code:
 - It starts as Claude.
 - After 4 fix rounds it switches to Codex automatically. This usually breaks a
   deadlock in which one LLM keeps fixing and the other keeps finding new problems.
-- Codex edits a detached worktree. Claude checks the diff and dismissals, then builds, tests and commits there.
+- Codex edits a detached worktree. The host checks the diff and dismissals, then builds, tests and commits there.
   Shepherd discards failed rounds there and rechecks the PR checkout before fast-forwarding it to a tested fix.
 - It asks after 8 rounds, or 4 rounds after the switch if the switch came late.
 - `/shepherd coder` sets the coder by hand and turns the automatic switch off.
@@ -119,7 +131,11 @@ The `/codex` command in [`../claude/codex`](../claude/codex) is built on it.
 
 `~/.claude/shepherd/<session id>.json`. It is per session and survives
 compaction. Each session only ever writes its own file. `shepherd.py` refuses to
-touch state when `CLAUDE_CODE_SESSION_ID` is unset. `add` takes a lock, so two
+touch state without a host session identity. Existing Claude filenames use
+`CLAUDE_CODE_SESSION_ID`. Codex uses `codex-<CODEX_THREAD_ID>.json` (falling
+back to `CODEX_SESSION_ID`) in the same directory. Status identifies the host,
+uses the Codex thread writer lock for liveness when available, and supplies
+the corresponding resume command. `add` takes a lock, so two
 sessions can't both claim the same PR, or two PRs from the same checkout and
 branch. `status all` labels each row with the PR's branch, falling back to
 `CLAUDE_BUFFER_NAME` (set by the claude-code.el Emacs package) and then the

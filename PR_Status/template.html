@@ -474,7 +474,7 @@ function findIt(p) {
   if (w.resume) bits.push(['if it has exited ', copyCode(w.resume)]);
   const line = el('div', {class: 'find'}, 'Find it: ', bits.flatMap((b, i) => i ? [sep(), b] : [b]));
   if (p.state !== 'blocked') return line;
-  return [line, el('div', {class: 'find'}, 'Answer there with ', copyCode('/shepherd resume ' + p.key + ' '))];
+  return [line, el('div', {class: 'find'}, 'Answer there with ', copyCode((p.host === 'codex' ? '$shepherd' : '/shepherd') + ' resume ' + p.key + ' '))];
 }
 let clamps = [];
 // a "more" button only where the text is cut off; measurable only while the tab shows
@@ -490,9 +490,9 @@ function showShepherd() {
     const main = el('tr', {class: 'main'},
       el('td', {class: 'c-title'}, el('a', {href: p.url, target: '_blank', rel: 'noopener'}, p.key),
          el('div', {class: 'sub'}, p.title), el('div', {class: 'sha'}, p.head)),
-      el('td', {}, p.session,
+      el('td', {}, p.session, el('div', {class: 'sub'}, p.host || 'claude'),
          !p.loop && ['active', 'blocked'].includes(p.state) ? el('div', {class: 'why'},
-           'no loop job — run /shepherd status in this session to restart it') : null),
+           'no loop job — run ' + (p.host === 'codex' ? '$shepherd' : '/shepherd') + ' status in this session to restart it') : null),
       el('td', {}, badge(p.state, STATE_CLS[p.state])),
       ['claude', 'codex', 'apreview', 'ci', 'merge'].map(k => el('td', {}, goalBadge((p.goals || {})[k]))),
       el('td', {class: 'num'}, String(p.rounds), el('div', {class: 'sub'}, p.coder)),

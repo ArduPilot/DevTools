@@ -1,6 +1,6 @@
 ---
 name: shepherd
-description: Shepherd one of the user's draft AIReview PRs to done — clean local Claude review, clean local Codex review, AP-Review ACCEPT on the PR, and green CI, all at the same head — fixing and pushing in a loop that re-checks every 30 minutes. Use when the user runs /shepherd NNNN, /shepherd status, /shepherd resume|stop|coder NNNN, or when the loop's own "/shepherd tick" fires.
+description: Shepherd one of the user's draft AIReview PRs to done — clean local Claude review, clean local Codex review, AP-Review ACCEPT on the PR, and green CI, all at the same head — fixing and pushing in a loop that re-checks every 30 minutes. Use when the user invokes $shepherd in Codex, /shepherd NNNN, /shepherd status, /shepherd resume|stop|coder NNNN, or when the loop's own "/shepherd tick" fires.
 ---
 
 # /shepherd — take a draft PR to "ready"
@@ -14,22 +14,24 @@ The goal for each PR is that **one head commit** has all four of:
 
 Any new commit makes all four stale, so fix in batches and push as rarely as possible.
 
-The helper `~/.claude/skills/shepherd/shepherd.py` (call it `H` below) owns the state,
-which is in `~/.claude/shepherd/$CLAUDE_CODE_SESSION_ID.json`. Use it for every fact it
-can give you, rather than re-deriving facts by hand. Commands print JSON. `status` prints a table
-unless run with `--all --json`.
+Use the `shepherd.py` beside this skill as `H`. Set `SHEPHERD_HOST=claude` or
+`SHEPHERD_HOST=codex` for helper calls according to the session running the skill.
+Both use the same state directory and claim lock. Commands print JSON. `status`
+prints a table unless run with `--all --json`.
 
-## Dispatch on `$ARGUMENTS`
+When reporting commands, use `$shepherd` in Codex and `/shepherd` in Claude Code.
+
+## Dispatch on the arguments
 
 | argument | action |
 |---|---|
 | `NNNN`, `owner/repo#NNNN` or a PR URL (`https://github.com/ArduPilot/ardupilot/pull/34131`, any repo; the URL is the unambiguous form for multi-repo work) | **start**: see below. In `resume`/`stop`, a bare number, `owner/repo#NNNN` or the URL's `owner/repo#NNNN` all work. |
 | `help` | show the user the command list from this table and the four goals, briefly. Do nothing else. |
-| `status` (or nothing) | run `H sweep`, then `H status`, and show its table verbatim. If `H cron` lists any active or blocked PR and its stored id is not in `CronList`, recreate the loop as in Start step 2. If neither active nor blocked PRs remain and an id is stored, delete that job if present and run `H cron none`. Add one line per blocked PR repeating its question. Do nothing else. |
-| `status all` | run `H status --all`, which shows every live Claude session's shepherded PRs, read-only, with a branch column. It also lists every open draft AIReview PR of the user's that no live session is driving, as `candidate` rows, with live AP-Review and CI status and what is needed before shepherd can start (usually a git-allow-push entry). Show the table verbatim and add the blocked questions. Pass `--stale` to include sessions that have exited, and `--done` to include finished, merged or stopped PRs. Do nothing else; never act on another session's PR. |
+| `status` (or nothing) | run `H sweep`, then `H status`, and show its table verbatim. Reconcile the loop as in Start step 2. Add one line per blocked PR repeating its question. Do nothing else. |
+| `status all` | run `H status --all`, which shows every live Claude or Codex session's shepherded PRs, read-only, with a branch column. It also lists every open draft AIReview PR of the user's that no live session is driving, as `candidate` rows, with live AP-Review and CI status and what is needed before shepherd can start (usually a git-allow-push entry). Show the table verbatim and add the blocked questions. Pass `--stale` to include sessions that have exited, and `--done` to include finished, merged or stopped PRs. Do nothing else; never act on another session's PR. |
 | `tick` | **tick**: the loop body, below. This is what the cron job sends. |
 | `resume NNNN [answer…]` | run `H set NNNN active` to confirm ownership, then apply the user's answer, make sure the loop exists, then run a tick for that PR now |
-| `stop NNNN` | `H set NNNN stopped --note "stopped by user"`. If no active or blocked PRs remain (`active_left` and `blocked_left` in its output), delete the cron job and run `H cron none`. |
+| `stop NNNN` | `H set NNNN stopped --note "stopped by user"`. If no active or blocked PRs remain (`active_left` and `blocked_left` in its output), remove the loop as in Start step 2. |
 | `coder NNNN [claude\|codex]` | show, or set, which LLM writes the fixes for that PR (`H coder NNNN [who]`). Setting it by hand turns off the automatic switch for that PR. |
 
 ## Start
@@ -42,18 +44,20 @@ unless run with `--all --json`.
      push URL is github.com:<head owner>/<repo>>`. Start from a known clone of the target repo (ask the user for its path if needed).
      Find the checkout with `git -C <clone> worktree list` and matching remote names with `H remotes DIR HEAD_OWNER/REPO --push`.
      Do not add the entry yourself or edit `~/.claude/push_allow_list.jsonl`.
-   - The helper also refuses a PR that another live Claude session is already shepherding.
+   - The helper also refuses a PR that another live session is already shepherding.
      Tell the user which session has it. Never edit or delete another session's state file
      in `~/.claude/shepherd/`.
    - Never work around a refusal. For example, do not convert the PR to a draft or add the
      label yourself.
 2. Ensure the loop exists:
-   - Run `H cron`. If the stored id is not in `CronList`, create the job with `CronCreate`
-     (cron `"7,37 * * * *"`, prompt `"/shepherd tick"`, recurring) and store it with
-     `H cron <id>`.
-   - One job serves every PR in the session.
-   - Recurring jobs expire after 7 days. Whenever a tick sees a job older than 6 days
-     (`epoch` in `H cron`), delete it and create a new one.
+   - **Codex:** run `H loop ensure` on start, status, resume, stop and at the end of each
+     tick. It creates or repairs the session's half-hourly systemd user timer when any PR is
+     active or blocked, and removes it otherwise. Report timer errors to the user. If the
+     sandbox cannot reach the user bus or write shared state, use the normal approval flow.
+   - **Claude:** run `H cron`. With active or blocked PRs, if the stored id is missing from
+     `CronList`, use `CronCreate` (cron `"7,37 * * * *"`, prompt `"/shepherd tick"`, recurring)
+     and store it with `H cron <id>`. Renew jobs older than six days on a tick. With no
+     active or blocked PRs, delete the session's job if present and run `H cron none`.
 3. Run a tick for this PR straight away, then report what you did and the next check time.
 
 ## Tick
@@ -104,7 +108,9 @@ is required as well as the other's.
 - To get `BASE`, take the merge-base of `LH` with the upstream base branch. Run a fetch of
   `pr.base` from the remote that points at `pr.repo` first. Only fetch; never change the
   base checkout. Use the fetched commit in `FETCH_HEAD` for the merge-base.
-- **claude**: start a *fresh* `Agent` (general-purpose).
+- **claude**: in Claude Code start a *fresh* `Agent` (general-purpose). In Codex,
+  run a fresh Claude CLI review from DIR, feeding the review instructions on stdin:
+  `claude -p --safe-mode --permission-mode plan --no-session-persistence < FILE`.
   - Give it only these: the checkout dir, the commit range, the PR title and the review
     instructions below.
   - Never give it earlier findings, your fixes, or your opinion. Anchoring defeats the
@@ -151,7 +157,11 @@ from claude to codex automatically after 4 fix rounds; `H bump` reports `"switch
 when that happens. Changing which LLM writes the code usually breaks a deadlock in which one
 LLM keeps fixing and the other keeps finding new problems.
 
-- **coder = claude**: you make the edits yourself.
+- **coder = claude in Claude Code**: you make the edits yourself.
+- **coder = claude in Codex**: follow the detached-worktree procedure below, using
+  `claude -p --permission-mode acceptEdits --tools Read,Glob,Grep,Edit,Write --session-id UUID < FILE`
+  in FIXDIR for the edit. Generate a fresh UUID for each round. For the one retry use
+  `--resume UUID` in place of `--session-id UUID`. Run tests yourself and inspect the changes.
 - **coder = codex**: Codex makes the edits, and you do everything around them.
   - Create a fresh detached worktree at `LH` under `SCRATCH` (call it `FIXDIR`).
     Populate pinned submodules there when needed. Run the fixer and its tests there.
@@ -259,7 +269,11 @@ reviewed `LH`, both local reviews pass at `LH`, and the fresh relation is `ahead
   `git -C DIR push REMOTE LH:refs/heads/BRANCH` will do.
 - The `push.default` setting does not matter, because the command names the remote and
   branch explicitly.
-- If the claude-push-gate hook denies the push, **ask**: give the user the hook's message
+- In Codex, if the user's instructions reserve pushes for them, **ask** with the exact
+  reviewed push command and wait. Otherwise execute the push via
+  `claude-push-gate --shepherd DIR REMOTE BRANCH LH [PRHEAD]` (include PRHEAD for a
+  rewritten branch). This runs the shared allow-list and pinned URL checks.
+- If the push gate denies the push, **ask**: give the user the hook's message
   and the git-allow-push command. Never try another form of push.
 - After a push, AP-Review re-reviews on its hourly sweep, and CI restarts. Both goals now
   show `waiting`/`pending`, which is expected. Stop this PR's tick here.
@@ -303,8 +317,7 @@ When `goals.all_pass` is true:
 
 ### End of tick
 
-- If no PR is `active` or `blocked` any more (`H cron` lists both), delete the cron job and run
-  `H cron none`. A blocked PR keeps the loop going, so the sweep notices when the user
+- Reconcile the loop as in Start step 2. A blocked PR keeps the loop going, so the sweep notices when the user
   merges or closes it.
 - End with **one short message**.
   - When nothing changed, a single line is enough, e.g.

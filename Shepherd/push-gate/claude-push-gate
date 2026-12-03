@@ -431,5 +431,28 @@ def main():
         decide('deny', f'claude-push-gate internal error on a possible push: {e!r}')
 
 
+def shepherd_push(args):
+    """Codex has no Claude Bash hook. Check and execute the same argument vector."""
+    if len(args) not in (4, 5):
+        sys.exit('usage: claude-push-gate --shepherd DIR REMOTE BRANCH HEAD [EXPECTED_REMOTE_HEAD]')
+    directory, remote, branch, head, *expected = args
+    if not all(re.fullmatch(r'[0-9a-f]{40}', sha) for sha in [head, *expected]):
+        sys.exit('expected full commit IDs')
+    if remote.startswith('-') or git(directory, 'check-ref-format', 'refs/heads/' + branch) is None:
+        sys.exit('invalid remote or branch')
+    spec = f'{head}:refs/heads/{branch}'
+    opts = ['--no-follow-tags']
+    if expected:
+        opts.append(f'--force-with-lease=refs/heads/{branch}:{expected[0]}')
+    try:
+        check_allowed(directory, remote, [spec], opts, load_allow())
+    except Deny as e:
+        sys.exit(redact_userinfo(str(e)))
+    os.execvp('git', ['git', '-C', directory, 'push', *opts, '--', remote, spec])
+
+
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:2] == ['--shepherd']:
+        shepherd_push(sys.argv[2:])
+    else:
+        main()
