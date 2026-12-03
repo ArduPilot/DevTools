@@ -3,6 +3,8 @@
 - [`claude/`](claude/): a Codex skill that asks Claude Code for a review or
   second opinion, retaining a conversation per working directory. Includes
   installation instructions and the session wrapper.
+- [Shepherd](../Shepherd/): drive a draft PR with `$shepherd` and see PRs owned
+  by either Codex or Claude Code with `$shepherd status all`.
 - [`codex-usage`](codex-usage): per-session usage and account quota viewer,
   documented below.
 

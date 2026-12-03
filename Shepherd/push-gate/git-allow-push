@@ -3,6 +3,7 @@
 Allow Claude Code sessions to git push one branch of one repo to one remote.
 
   git-allow-push                    allow current repo, current branch, default remote
+  git-allow-push DIR                as if run after cd DIR
   git-allow-push -b pr-foo          allow pr-foo in whichever worktree of this repo has it checked out
   git-allow-push -b pr-foo -r myfork --dir ~/ardupilot
   git-allow-push --list
@@ -100,6 +101,7 @@ def key(e):
 
 def main():
     ap = argparse.ArgumentParser(description='allow Claude sessions to push a branch')
+    ap.add_argument('path', nargs='?', metavar='DIR', help='run as if started in DIR')
     ap.add_argument('--dir', '-d', help='repository directory (default: the worktree that has --branch '
                     'checked out, else the current directory)')
     ap.add_argument('--branch', '-b', help='branch (default: current branch)')
@@ -111,6 +113,13 @@ def main():
     ap.add_argument('--prune', action='store_true',
                     help='remove entries whose directory no longer exists (e.g. removed worktrees)')
     args = ap.parse_args()
+    if args.path is not None:
+        if args.dir:
+            sys.exit('give DIR or --dir, not both')
+        try:
+            os.chdir(os.path.expanduser(args.path))
+        except OSError as e:
+            sys.exit(f'{args.path!r}: {e.strerror}')
 
     if args.list:
         for e in load():
@@ -133,7 +142,7 @@ def main():
 
     top = git(args.dir or '.', 'rev-parse', '--show-toplevel')
     if not top:
-        sys.exit(f'{args.dir or "."} is not a git repository')
+        sys.exit(f'{args.dir or os.getcwd()} is not a git repository')
     top = os.path.realpath(top)
 
     common = git(top, 'rev-parse', '--path-format=absolute', '--git-common-dir')
