@@ -41,7 +41,7 @@ DEFAULTS = {
     "stale_minutes": 60,
     "token_file": "",
     "page_size": 25,
-    "apreview": None,
+    "apreview": {"user": "AP-Review"},
     "ci_status": "",
     "devcall": {},
     "shepherd": "",
@@ -161,7 +161,7 @@ def load_config(path):
     for k in ("output", "token_file", "shepherd"):
         if cfg[k]:
             cfg[k] = os.path.join(base, os.path.expanduser(cfg[k]))
-    ar = cfg["apreview"]
+    ar = cfg["apreview"] = dict(cfg["apreview"]) if cfg["apreview"] else None  # not the shared default
     if ar:
         ar.setdefault("user", "")
         ar.setdefault("field", "Result")
@@ -320,7 +320,10 @@ def fetch_apreview_comments(cfg, token, prs):
             if not page["pageInfo"]["hasPreviousPage"]:
                 break
             variables = {"id": pr["id"], "before": page["pageInfo"]["startCursor"]}
-            page = graphql(token, variables, OLDER_COMMENTS_QUERY)["node"]["comments"]
+            older = graphql(token, variables, OLDER_COMMENTS_QUERY)["node"]
+            if not older:  # incomplete: fail like any other lookup, keeping the old page
+                raise RuntimeError(f"older comments of {pr['id']} unavailable")
+            page = older["comments"]
     ids = list(pr_ids)
     for i in range(0, len(ids), 50):
         for node in graphql(token, {"ids": ids[i:i+50]}, COMMENT_QUERY)["nodes"]:
