@@ -26,7 +26,7 @@
     "stale_minutes": 60,
     "token_file": "",
     "page_size": 25,
-    "apreview": null,
+    "apreview": {"user": "AP-Review"},
     "ci_status": "",
     "devcall": {},
     "shepherd": ""
