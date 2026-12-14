@@ -106,7 +106,7 @@ button.more { font: inherit; font-size: 12px; padding: 0; margin-top: 2px; borde
     <button type="button" role="tab" data-tab="prs">PRs</button>
     <button type="button" role="tab" data-tab="shepherd">Shepherd</button>
   </nav>
-  <span class="searchbox prs-only">
+  <span class="searchbox">
     <input id="search" type="search" placeholder="Search title, repo, number, reviewer…  ( / )" autocomplete="off">
     <button id="clear" type="button" title="Clear the search (Esc)" aria-label="Clear the search" hidden>×</button>
   </span>
@@ -121,6 +121,7 @@ button.more { font: inherit; font-size: 12px; padding: 0; margin-top: 2px; borde
   <tbody id="rows"></tbody>
 </table>
 <div id="empty" class="prs-only" hidden>No PRs match.</div>
+<div id="shempty" class="shep-only" hidden>No shepherded PRs match.</div>
 <table class="shep-only">
   <thead><tr><th class="nosort">PR</th><th class="nosort" title="PR branch, or the Claude session if unknown">branch</th><th class="nosort">state</th>
     <th class="nosort">claude</th><th class="nosort">codex</th><th class="nosort">AP-Review</th><th class="nosort">CI</th>
@@ -168,7 +169,7 @@ for (const [u, t] of Object.entries(ticks)) {
 }
 save(STATE_KEY, ticks);
 
-const prefs = Object.assign({sort: 'updated', dir: -1, q: '', hideDone: false}, load(PREF_KEY, {}));
+const prefs = Object.assign({sort: 'updated', dir: -1, q: '', shq: '', hideDone: false}, load(PREF_KEY, {}));
 
 function ago(iso) {
   if (!iso) return '';
@@ -394,16 +395,17 @@ if (DATA.ci_status) {
 }
 
 const clear = document.getElementById('clear');
-search.value = prefs.q;
-clear.hidden = !search.value;
+const shepTab = () => document.body.classList.contains('shep');
 hideDone.checked = prefs.hideDone;
+// each tab keeps its own search
 search.addEventListener('input', () => {
-  prefs.q = search.value; save(PREF_KEY, prefs); clear.hidden = !search.value; refresh();
+  if (shepTab()) { prefs.shq = search.value; showShepherd(); fitClamps(); } else { prefs.q = search.value; refresh(); }
+  save(PREF_KEY, prefs); clear.hidden = !search.value;
 });
 clear.addEventListener('click', () => { search.value = ''; search.dispatchEvent(new Event('input')); search.focus(); });
 hideDone.addEventListener('change', () => { prefs.hideDone = hideDone.checked; save(PREF_KEY, prefs); refresh(); });
 document.addEventListener('keydown', e => {
-  if (e.key === '/' && document.activeElement !== search && !document.body.classList.contains('shep')) { e.preventDefault(); search.focus(); search.select(); }
+  if (e.key === '/' && document.activeElement !== search) { e.preventDefault(); search.focus(); search.select(); }
   else if (e.key === 'Escape' && document.activeElement === search) { search.value = ''; search.dispatchEvent(new Event('input')); }
 });
 
@@ -481,10 +483,17 @@ let clamps = [];
 function fitClamps() {
   for (const [q, more] of clamps) more.hidden = q.classList.contains('clamp') && q.scrollHeight <= q.clientHeight + 1;
 }
+function shepHay(p) {
+  const w = p.where || {};
+  return [p.key, '#' + String(p.key).split('#')[1], p.title, p.session, p.host || 'claude', p.state, p.coder,
+          Object.entries(p.goals || {}).map(([k, v]) => k + ' ' + v).join(' '), p.question, p.last,
+          w.title, w.buffer, w.cwd, p.draft ? 'draft' : ''].join(' ').toLowerCase();
+}
 function showShepherd() {
   // blocked and done first: they are waiting on you
   const ORDER = {blocked: 0, done: 1, active: 2};
-  const rows = SHEP.prs.slice().sort((a, b) => cmp(a.state in ORDER ? ORDER[a.state] : 3, b.state in ORDER ? ORDER[b.state] : 3) || cmp(a.key, b.key));
+  const terms = prefs.shq.toLowerCase().split(/\s+/).filter(Boolean);
+  const rows = SHEP.prs.filter(p => terms.every(t => shepHay(p).includes(t))).sort((a, b) => cmp(a.state in ORDER ? ORDER[a.state] : 3, b.state in ORDER ? ORDER[b.state] : 3) || cmp(a.key, b.key));
   clamps = [];
   document.getElementById('shrows').replaceChildren(...rows.flatMap(p => {
     const main = el('tr', {class: 'main'},
@@ -518,14 +527,19 @@ function showShepherd() {
     }
     return [main, el('tr', {class: 'detail'}, el('td', {colspan: 10}, body, findIt(p)))];
   }));
+  document.getElementById('shempty').hidden = rows.length > 0;
   const n = s => SHEP.prs.filter(p => p.state === s).length;
-  document.getElementById('shcounts').textContent =
+  document.getElementById('shcounts').textContent = (terms.length ? rows.length + ' shown · ' : '') +
     n('active') + ' active · ' + n('blocked') + ' blocked · ' + n('done') + ' done';
 }
 const tabs = document.getElementById('tabs');
 function setTab(name) {
   const shep = name === 'shepherd' && !tabs.hidden;
   document.body.classList.toggle('shep', shep);
+  search.value = shep ? prefs.shq : prefs.q;
+  search.placeholder = shep ? 'Search PR, title, branch, state, question…  ( / )'
+                            : 'Search title, repo, number, reviewer…  ( / )';
+  clear.hidden = !search.value;
   if (shep) fitClamps();
   for (const b of tabs.querySelectorAll('button')) b.setAttribute('aria-selected', String((b.dataset.tab === 'shepherd') === shep));
 }

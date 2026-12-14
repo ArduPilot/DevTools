@@ -37,7 +37,7 @@ The script tries these in order: `$GH_TOKEN` / `$GITHUB_TOKEN`, then `token_file
 - The PR's branch is shown under its title and links to the branch on GitHub. It's shown as `owner:branch` when it's in a repo that belongs to neither the PR's repo nor its author, such as someone else's fork. It's included in the search.
 - For a PR from another repo, such as a fork, where CI ran on the branch, the CI column also shows a smaller "fork:" badge for the CI that ran on the branch there, e.g. on push. It links to that repo's Actions runs for the branch. The column sorts on the PR's own CI.
 - Click a column header to sort it. Type to search; all words must match. `/` focuses the search box, and Esc or the × button in the box clears it.
-- With `shepherd` set, a Shepherd tab appears while any PR is being shepherded, is blocked waiting for your answer, or is done but still open (see below). The URL fragment `#shepherd` selects that tab, including across reloads.
+- With `shepherd` set, a Shepherd tab appears while any PR is being shepherded, is blocked waiting for your answer, or is done but still open (see below). The URL fragment `#shepherd` selects that tab, including across reloads. The search box works there too, matching the PR, title, branch, state, goals and question text, and each tab keeps its own search.
 - The page reloads itself every `refresh_seconds`. The "updated" time turns red after `stale_minutes`.
 
 ## config.json
