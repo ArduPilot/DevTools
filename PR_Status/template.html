@@ -428,6 +428,18 @@ function goalBadge(g) {
   const m = v.match(/^(\S+)\s*\((.*)\)$/);
   return m ? badge(m[1], cls, m[2]) : badge(v, cls);
 }
+// Shepherd's apreview goal shown as the verdict, as on the PR tab
+function apBadge(g) {
+  const v = String(g || '?');
+  const verdict = w => APR[w] || [w.toLowerCase(), '', 2];
+  if (v === 'pass') return badge('accept', 'ok', 'ACCEPT at the current head');
+  let m = v.match(/^fail \((.+)\)$/);
+  if (m) { const r = verdict(m[1]); return badge(r[0], r[1], m[1] + ' at the current head'); }
+  m = v.match(/^waiting \((.+) at (\S+)\)$/);
+  if (m) return badge(verdict(m[1])[0] + ' (old)', 'info', m[1] + ' at ' + m[2] + ', not the current head: waiting for a new review');
+  if (v === 'waiting (no review yet)') return badge('none', 'info', 'no review yet');
+  return goalBadge(v);
+}
 const STATE_CLS = {active: 'info', blocked: 'warn', done: 'ok'};
 // one item per line: the questions put lists and options inline
 function tidy(t) {
@@ -503,7 +515,7 @@ function showShepherd() {
          !p.loop && ['active', 'blocked'].includes(p.state) ? el('div', {class: 'why'},
            'no loop job — run /shepherd status in this session to restart it') : null),
       el('td', {}, badge(p.state, STATE_CLS[p.state])),
-      ['claude', 'codex', 'apreview', 'ci', 'merge'].map(k => el('td', {}, goalBadge((p.goals || {})[k]))),
+      ['claude', 'codex', 'apreview', 'ci', 'merge'].map(k => el('td', {}, (k === 'apreview' ? apBadge : goalBadge)((p.goals || {})[k]))),
       el('td', {class: 'num'}, String(p.rounds), el('div', {class: 'sub'}, p.coder)),
       el('td', {class: 'c-time', title: p.last_check || ''}, ago(p.last_check)));
     let body;
