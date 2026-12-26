@@ -13,7 +13,7 @@ private to one Claude or Codex session. Commands print JSON. `status` prints a t
   shepherd.py review KEY claude|codex --head SHA   run a fresh read-only review from Codex
   shepherd.py status [--all]       markdown table of tracked PRs (this session, or every live one)
   shepherd.py status --all --json  the same, as JSON (for the PR_Status page)
-  shepherd.py record KEY claude|codex pass|fail --head SHA --base BRANCH --merge-base SHA [--note TEXT]
+  shepherd.py record KEY claude|codex pass|fail --head SHA --base BRANCH --merge-base SHA [--review-id ID] [--note TEXT]
   shepherd.py set KEY STATE [--question TEXT] [--note TEXT]
   shepherd.py bump KEY             count one more fix round, print the total
   shepherd.py sweep                mark this session's PRs that were merged or closed
@@ -707,6 +707,7 @@ def require_live_owner(st, rec):
 
 def renew_claim(st, rec, new_target=False):
     discard_expired_delivery(st)
+    rec.pop('pending_reviews', None)
     new_claim = new_target or rec.get('state') not in ('active', 'blocked') or legacy_taken_over(SESSION, st, rec)
     if not new_claim and 'owner' not in rec:
         require_live_owner(st, rec)  # legacy claims keep their thread liveness check
@@ -1445,6 +1446,7 @@ def snapshot(a, reviewing=False):
         for k in APPROVAL:
             rec.pop(k, None)
         rec['snapshot_id'] = uuid.uuid4().hex
+        started = time.time()
         try:
             save(st)
         except Die:
@@ -1457,10 +1459,21 @@ def snapshot(a, reviewing=False):
     info, pr = resolve(key)
     info = claimed_info(rec, info)
     ours(rec, info)
+    if reviewing:
+        loc = info['local']
+        if info['errors'] or not loc or not loc['checked_out'] or loc['dirty']:
+            die(f'{key} needs an active claim and clean checkout; check snapshot')
+        if not re.fullmatch('[0-9a-f]{40}', a.head) or loc['local_head'] != a.head:
+            die('review needs the full current local head; check snapshot')
+        if loc['relation'] != 'in-sync' and not unpushed(loc):
+            die(f'cannot review local branch: {loc["relation"]}')
     if info['local'] and (rec.get('reviews') or reviewing) and pr.get('baseRefOid'):
         fetch_base(info['local']['dir'], info['repo'], pr['baseRefOid'])
     g, ap, c = goals(rec, info, pr)
-    merge_blocked(g, info, pr)
+    if reviewing:
+        g[a.kind] = 'todo'
+        g['all_pass'] = False
+    conflict = merge_blocked(g, info, pr)
     # the lookup takes a while: save only what it found, on top of the state as it is now,
     # so a stop or set made meanwhile isn't undone
     with lock():
@@ -1475,7 +1488,17 @@ def snapshot(a, reviewing=False):
         if cur['state'] in ('active', 'blocked'):
             require_live_owner(st, cur)
             check_claim(key, info.get('local') or cur)
+        if reviewing:
+            # An interrupted repeat review must not leave its earlier pass usable.
+            cur.get('reviews', {}).pop(a.kind, None)
+            cur.get('pending_reviews', {}).pop(a.kind, None)
         checked = datetime.datetime.now().astimezone()
+        loc = info.get('local') or {}
+        if (HOST == 'codex' and not reviewing and cur['state'] == 'active' and not info['errors']
+                and loc.get('checked_out') and not loc['dirty'] and unpushed(loc)
+                and g['claude'] == g['codex'] == 'pass' and not conflict):
+            cur['push_head'] = loc['local_head']
+            cur['push_target'] = dict(push_target(loc), urls=loc.get('push_urls'), at=started)
         cur.update(last_check=checked.strftime('%Y-%m-%d %H:%M'), last_check_iso=checked.isoformat(timespec='seconds'),
                    last_goals=g, last_head=info['head'])
         if 'rewritten' not in rec:
@@ -1553,12 +1576,6 @@ def cmd_review(a):
     snap = fresh_snapshot(a, reviewing=True)
     key, rec, info = snap['key'], snap['record'], snap['pr']
     loc = info['local']
-    if info['errors'] or not loc or not loc['checked_out'] or loc['dirty']:
-        die(f'{key} needs an active claim and clean checkout; check snapshot')
-    if not re.fullmatch('[0-9a-f]{40}', a.head) or loc['local_head'] != a.head:
-        die('review needs the full current local head; check snapshot')
-    if loc['relation'] not in ('in-sync', 'rewritten (ours, unpushed)') and not loc['relation'].startswith('ahead '):
-        die(f'cannot review local branch: {loc["relation"]}')
     directory = loc['dir']
     base = git(directory, 'merge-base', info['base_head'], a.head)
     if not base:
@@ -1581,8 +1598,10 @@ def cmd_review(a):
             die('PR record changed during review; check snapshot')
         require_live_owner(st, st['prs'][key])
         check_claim(key, rec)
-    print(json.dumps(dict(key=key, kind=a.kind, head=a.head, base=info['base'], merge_base=base,
-                          verdict=verdict, report=report), indent=1))
+        review = dict(review_id=uuid.uuid4().hex, head=a.head, base=info['base'], merge_base=base)
+        st['prs'][key].setdefault('pending_reviews', {})[a.kind] = review
+        save(st)
+    print(json.dumps(dict(key=key, kind=a.kind, **review, verdict=verdict, report=report), indent=1))
 
 
 def pr_data(key, rec, cached, notes, tag='', host=None):
@@ -1816,8 +1835,13 @@ def cmd_record(a):
             die('--head must be the full reviewed SHA: the push hooks compare it exactly')
         if not re.fullmatch(r'[0-9a-f]{40}', a.merge_base):
             die('--merge-base must be the full reviewed merge-base SHA')
-        rec.setdefault('reviews', {})[a.kind] = {
-            'head': a.head, 'base': a.base, 'merge_base': a.merge_base, 'result': a.result, 'at': now(), 'note': a.note}
+        reviewed = dict(head=a.head, base=a.base, merge_base=a.merge_base)
+        if HOST == 'codex':
+            pending = rec.get('pending_reviews', {})
+            if rec['state'] != 'active' or pending.get(a.kind) != dict(reviewed, review_id=a.review_id):
+                die('no matching completed review; check the review ID and range')
+            del pending[a.kind]
+        rec.setdefault('reviews', {})[a.kind] = dict(reviewed, result=a.result, at=now(), note=a.note)
         log_event(rec, f'{a.kind} review {a.result} at {a.head[:10]}' + (f': {a.note}' if a.note else ''))
         save(st)
         print(json.dumps({'key': key, 'reviews': rec['reviews']}, indent=1))
@@ -2190,6 +2214,7 @@ def main():
     p.add_argument('--head', required=True)
     p.add_argument('--base', required=True)
     p.add_argument('--merge-base', required=True)
+    p.add_argument('--review-id', required=HOST == 'codex')
     p.add_argument('--note')
     p = sub.add_parser('set')
     p.add_argument('key')

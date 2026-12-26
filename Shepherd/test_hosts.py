@@ -1,9 +1,11 @@
 """Cross-host ownership and status regressions. Uses only temporary local state."""
 import contextlib
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
@@ -912,6 +914,107 @@ class HostTests(unittest.TestCase):
             self.stop_owner()
             self.assertFalse(h.other_shepherds(self.key))
 
+    def test_only_clean_reviewed_snapshot_enables_push(self):
+        st = h.load()
+        rec = st['prs'][self.key]
+        rec.update(state='active', remote='fork')
+        h.save(st)
+        head = 'a' * 40
+        local = dict(dir=str(self.root), remote='fork', branch='fix', checked_out=True, dirty=False,
+                     relation='ahead 1', local_head=head, push_urls='digest')
+        info = dict(repo='owner/repo', local=local, head='b' * 40, mergeable='MERGEABLE', errors=[])
+        goals = dict(claude='pass', codex='pass')
+
+        def snapshot():
+            h.cmd_snapshot(Namespace(key=self.key))
+            return h.load()['prs'][self.key].get('push_head')
+
+        with patch.object(h, 'resolve', return_value=(info, {})) as resolve, \
+                patch.object(h, 'goals', return_value=(goals, None, None)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(snapshot(), head)
+            info['mergeable'] = 'CONFLICTING'
+            self.assertIsNone(snapshot())
+            st = h.load()
+            base = 'c' * 40
+            with patch.object(h, 'merge_conflict', return_value=False):
+                resolve.return_value = info, {'baseRefOid': base}
+                self.assertEqual(snapshot(), head)
+                self.assertEqual(h.load()['prs'][self.key]['last_goals']['merge'], 'ok')
+                # live status describes the same local update
+                goals['merge'] = 'CONFLICT'
+                live = h.pr_data(self.key, h.load()['prs'][self.key], False, [])
+                self.assertEqual(live['goals']['merge'], 'ok')
+            # the published head merges, but the unpushed update conflicts with the base
+            info['mergeable'] = 'MERGEABLE'
+            with patch.object(h, 'merge_conflict', return_value=True):
+                self.assertIsNone(snapshot())
+            self.assertEqual(h.load()['prs'][self.key]['last_goals']['merge'], 'CONFLICT')
+            info['mergeable'] = 'CONFLICTING'
+            local['relation'] = 'diverged'
+            st['prs'][self.key].update(rewritten=head, rewritten_from=info['head'],
+                                       reviews={'codex': {'merge_base': base}})
+            h.save(st)
+            with patch.object(h, 'git', return_value=''), patch.object(h, 'merge_conflict', return_value=False):
+                resolve.return_value = info, {'baseRefOid': base}
+                self.assertEqual(snapshot(), head)
+                resolve.return_value = info, {'baseRefOid': 'd' * 40}
+                with patch.object(h, 'merge_conflict', return_value=True):
+                    self.assertIsNone(snapshot())
+                self.assertEqual(snapshot(), head)
+                goals['codex'] = 'stale (merge-base changed or unknown)'
+                self.assertIsNone(snapshot())
+                goals['codex'] = 'pass'
+            st['prs'][self.key] = rec
+            h.save(st)
+            local['relation'] = 'ahead 1'
+            resolve.return_value = info, {}
+            info['mergeable'] = 'MERGEABLE'
+            self.assertEqual(snapshot(), head)
+            target = h.load()['prs'][self.key]['push_target']
+            self.assertEqual({k: target[k] for k in ('dir', 'remote', 'branch', 'urls')},
+                             dict(dir=os.path.realpath(self.root), remote='fork', branch='fix', urls='digest'))
+            # a lookup that fails must not leave the earlier approval behind
+            resolve.side_effect = h.Die('gh pr view failed')
+            with self.assertRaises(h.Die):
+                snapshot()
+            for field in h.APPROVAL:
+                self.assertNotIn(field, h.load()['prs'][self.key])
+            resolve.side_effect = None
+            self.assertEqual(snapshot(), head)
+            def overlapping_lookup(key):
+                resolve.side_effect = h.Die('newer lookup failed')
+                with self.assertRaisesRegex(h.Die, 'newer lookup failed'):
+                    snapshot()
+                return info, {}
+
+            resolve.side_effect = overlapping_lookup
+            with self.assertRaisesRegex(h.Die, 'superseded'):
+                snapshot()
+            self.assertNotIn('push_head', h.load()['prs'][self.key])
+            resolve.side_effect = None
+            # the allow-listed target moved since add: that is not the claim being approved
+            for field, value in (('remote', 'elsewhere'), ('dir', str(self.root / 'thread-writer-locks'))):
+                saved, local[field] = local[field], value
+                self.assertIsNone(snapshot())
+                self.assertNotIn('push_target', h.load()['prs'][self.key])
+                self.assertIn('run add again', info['errors'].pop())
+                local[field] = saved
+            self.assertEqual(snapshot(), head)
+            local['dirty'] = True
+            self.assertIsNone(snapshot())
+            local['dirty'] = False
+            goals['codex'] = 'stale'
+            self.assertIsNone(snapshot())
+            goals['codex'] = 'pass'
+            info['errors'].append('PR is no longer a draft')
+            self.assertIsNone(snapshot())
+            info['errors'].clear()
+            self.assertEqual(snapshot(), head)
+            st = h.load()
+            h.log_event(st['prs'][self.key], 'review changed')
+            self.assertNotIn('push_head', st['prs'][self.key])
+
     def test_claude_snapshot_reports_changed_checkout(self):
         rec = dict(state='active', dir=str(self.root / 'old'), remote='fork', branch='other', url='url')
         local = dict(dir=str(self.root / 'old'), remote='fork', branch='other', relation='in-sync')
@@ -1031,12 +1134,15 @@ class HostTests(unittest.TestCase):
 
     def test_codex_reviews_need_the_full_head(self):
         args = Namespace(key=self.key, kind='codex', result='pass', head='a' * 40, base='master',
-                         merge_base='b' * 40, note=None)
+                         merge_base='b' * 40, note=None, review_id='review')
+        st = h.load()
+        pending = dict(review_id=args.review_id, head=args.head, base=args.base, merge_base=args.merge_base)
+        st['prs'][self.key].update(state='active', pending_reviews=dict(codex=pending))
+        h.save(st)
         with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(h.Die, 'full reviewed SHA'):
+                h.cmd_record(Namespace(**dict(vars(args), head=args.head[:12])))
             h.cmd_record(args)
-            args.head = 'c' * 12
-            with self.assertRaises(h.Die):
-                h.cmd_record(args)
         self.assertEqual(h.load()['prs'][self.key]['reviews']['codex']['head'], 'a' * 40)
         rec = h.load()['prs'][self.key]
         rec['reviews']['codex']['head'] = 'a' * 10
@@ -1053,6 +1159,66 @@ class HostTests(unittest.TestCase):
             with patch.object(h, 'HOST', 'claude'):
                 goals, _, _ = h.goals(rec, info, dict(baseRefOid='b' * 40), 'codex')
             self.assertTrue(goals['codex'].startswith('stale'))
+
+    def review_checkout(self):
+        head, base = 'a' * 40, 'b' * 40
+        st = h.load()
+        st['prs'][self.key].update(state='active', remote='fork', reviews={
+            kind: dict(head=head, base='main', merge_base=base, result='pass') for kind in h.CODERS})
+        h.save(st)
+        local = dict(dir=str(self.root), remote='fork', branch='fix', checked_out=True, dirty=False,
+                     relation='ahead 1', local_head=head)
+        info = dict(repo='owner/repo', title='Title', local=local, head=base, base='main', errors=[],
+                    mergeable='MERGEABLE')
+        return info, head, base
+
+    def test_record_matches_latest_review_once_per_kind(self):
+        info, head, base = self.review_checkout()
+
+        def review(kind):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                h.cmd_review(Namespace(key=self.key, kind=kind, head=head))
+            return Namespace(**json.loads(out.getvalue()), result='pass', note=None)
+
+        with patch.object(h, 'resolve', return_value=(info, dict(baseRefOid=base))), \
+                patch.object(h, 'git', return_value=base), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(h, 'run_review', return_value=('VERDICT: CLEAN', 'CLEAN')) as reviewer:
+            first = review('codex')
+            claude = review('claude')
+            reviewer.return_value = ('VERDICT: ISSUES', 'ISSUES')
+            latest = review('codex')
+            latest.result = 'fail'
+            for invalid in (first, Namespace(**dict(vars(latest), base='other'))):
+                with self.assertRaisesRegex(h.Die, 'review ID'):
+                    h.cmd_record(invalid)
+            h.cmd_record(latest)
+            h.cmd_record(claude)
+            latest.result = 'pass'
+            for delayed in (first, latest):
+                with self.assertRaisesRegex(h.Die, 'review ID'):
+                    h.cmd_record(delayed)
+        reviews = h.load()['prs'][self.key]['reviews']
+        self.assertEqual(reviews['codex']['result'], 'fail')
+        self.assertEqual(reviews['claude']['result'], 'pass')
+
+    def test_failed_repeat_review_withdraws_pass(self):
+        info, head, base = self.review_checkout()
+        args = Namespace(key=self.key, kind='codex', head=head)
+        with patch.object(h, 'resolve', return_value=(info, dict(baseRefOid=base))), \
+                patch.object(h, 'git', return_value=base), patch.object(h, 'merge_conflict', return_value=False), \
+                patch.object(h, 'run_review', side_effect=h.Die('review failed')):
+            self.assertEqual(h.snapshot(args)['record']['push_head'], head)
+            reviews = h.load()['prs'][self.key]['reviews']
+            for wrong in (base, head[:12]):
+                with self.assertRaisesRegex(h.Die, 'current local head'):
+                    h.cmd_review(Namespace(key=self.key, kind='codex', head=wrong))
+                self.assertEqual(h.load()['prs'][self.key]['reviews'], reviews)
+            with self.assertRaisesRegex(h.Die, 'review failed'):
+                h.cmd_review(args)
+            snap = h.snapshot(args)
+        self.assertEqual(snap['goals']['claude'], 'pass')
+        self.assertEqual(snap['goals']['codex'], 'todo')
+        self.assertNotIn('push_head', snap['record'])
 
     def test_review_both_clients(self):
         directory = self.root / 'checkout'
@@ -1521,6 +1687,144 @@ class HostTests(unittest.TestCase):
             for rc, errors in ((1, []), (0, [{'message': 'lookup failed'}])):
                 with self.assertRaisesRegex(h.Die, 'retry'):
                     h.pr_view('owner/repo', 1)
+
+    def test_removed_and_legacy_claims(self):
+        gate = runpy.run_path(str(Path(h.__file__).parent / 'push-gate' / 'claude-push-gate'))
+        claim = gate['check_claims']
+        args = (self.root, 'other-session', self.key, str(self.root), 'fix')
+        broken = self.root / 'broken.json'
+        for released in (None, [None], [{}], [{'key': 1}]):
+            broken.write_text(json.dumps({'prs': {}, 'released_claims': released}))
+            with self.assertRaisesRegex(gate['Deny'], 'session broken has .*unreadable released claim'):
+                claim(*args, 51)
+            claim(*args, broken.stat().st_ctime + 2)
+        broken.write_text(json.dumps({'prs': {self.key: []}}))
+        with self.assertRaisesRegex(gate['Deny'], 'unreadable claim'):
+            claim(*args, 51)
+        broken.write_text(json.dumps({'prs': {'unrelated/pr#2': []}}))
+        os.utime(self.statefile, (50, 50))
+        claim(*args, 51)
+        with self.assertRaises(gate['Deny']):
+            claim(*args, 49)
+        st = h.load()
+        rec = st['prs'][self.key]
+        rec['state'] = 'done'
+        h.save(st)
+        claim(*args, 49)
+        rec['updated'] = 50
+        h.save(st)
+        with self.assertRaises(gate['Deny']):
+            claim(*args, 49)
+        with contextlib.redirect_stdout(io.StringIO()):
+            h.cmd_remove(Namespace(key=self.key))
+        released = h.load()['released_claims'][0]['updated']
+        with self.assertRaises(gate['Deny']):
+            claim(*args, released - 1)
+        claim(*args, released + 1)
+
+    def test_codex_object_lookup(self):
+        hook = Path(h.__file__).parent / 'push-gate' / 'claude-push-gate'
+        lookup = 'git show a533a391:Shepherd/push-gate/claude-push-gate'
+        for event in ('PreToolUse', 'PermissionRequest'):
+            for command, allowed in ((lookup, True), (lookup.replace('show', 'cat-file -p'), True),
+                                     (lookup + ' && git push', False),
+                                     ('git show --output=push HEAD:file', False)):
+                data = dict(hook_event_name=event, tool_name='Bash', tool_input={'command': command})
+                result = subprocess.run([hook, '--codex', event], input=json.dumps(data), cwd=self.root,
+                                        text=True, capture_output=True, check=True)
+                if allowed:
+                    self.assertEqual(result.stdout, '')
+                else:
+                    output = json.loads(result.stdout)['hookSpecificOutput']
+                    decision = output.get('permissionDecision') or output['decision']['behavior']
+                    self.assertEqual(decision, 'deny')
+
+    def test_gate_value_errors(self):
+        main = runpy.run_path(str(Path(h.__file__).parent / 'push-gate' / 'claude-push-gate'))['main']
+        command = json.dumps(dict(tool_name='Bash', tool_input={'command': 'git push'}))
+        def fail(*_):
+            raise ValueError('invalid value')
+        for failing, reason in [('suspicious', 'internal error'), ('parse_push', 'standalone'),
+                                ('check_allowed', 'internal error')]:
+            mocks = dict(suspicious=lambda *_: True, parse_push=lambda *_: ('dir', 'remote', [], []),
+                         load_allow=lambda: [], check_allowed=fail)
+            mocks[failing] = fail
+            with patch.dict(main.__globals__, mocks), patch.object(sys, 'stdin', io.StringIO(command)), \
+                    contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
+                main()
+            self.assertIn(reason, json.loads(output.getvalue())['hookSpecificOutput']['permissionDecisionReason'])
+
+    def test_rewrite_baseline_only_required_for_non_fast_forward(self):
+        check = runpy.run_path(str(Path(h.__file__).parent / 'push-gate' / 'claude-push-gate'))['check_shepherd']
+        directory = os.path.realpath(self.root)
+        previous, head, old = (letter * 40 for letter in 'abc')
+        opts = ['--no-follow-tags', '--force-with-lease=refs/heads/fix:' + previous]
+        specs = [head + ':refs/heads/fix']
+        cmd = ' '.join(['git', '-C', directory, 'push', *opts, '--', 'fork', *specs])
+        st = h.load()
+        rec = st['prs'][self.key]
+        rec.update(state='active', remote='fork', push_head=head, last_head=previous, rewritten_from=old,
+                   reviews={k: dict(result='pass', head=head) for k in ('claude', 'codex')},
+                   push_target=dict(dir=directory, remote='fork', branch='fix', at=time.time(),
+                                    urls=hashlib.sha256(b'url').hexdigest()))
+        state = self.root / '.claude' / 'shepherd' / self.statefile.name
+        state.parent.mkdir(parents=True)
+        replies = {'remote': 'url', 'symbolic-ref': 'refs/heads/fix', 'rev-parse': head, 'merge-base': ''}
+        args = ({'session_id': 'test'}, cmd, directory, 'fork', specs, opts)
+        with patch.dict(os.environ, HOME=directory), \
+                patch.dict(check.__globals__, git=lambda _, command, *args: replies[command],
+                           check_hooks=lambda _: None):
+            alias = self.root / 'linked'
+            alias.symlink_to(directory, target_is_directory=True)
+            with self.assertRaisesRegex(check.__globals__['Deny'], 'resolved checkout path') as denial:
+                check(args[0], cmd.replace(directory, str(alias)), *args[2:])
+            self.assertIn(directory, str(denial.exception))
+            other = dict(rec, owner=dict(rec['owner'], start='0'))
+            st['prs'] = {'owner/repo#2': other, self.key: rec}
+            state.write_text(json.dumps(st))
+            check(*args)
+            other['owner'] = rec['owner']
+            state.write_text(json.dumps(st))
+            with self.assertRaisesRegex(check.__globals__['Deny'], 'multiple Shepherd claims'):
+                check(*args)
+            del st['prs']['owner/repo#2']
+            state.write_text(json.dumps(st))
+            check(*args)
+            replies['merge-base'] = None
+            with self.assertRaisesRegex(check.__globals__['Deny'], 'non-fast-forward'):
+                check(*args)
+            rec['rewritten_from'] = previous
+            state.write_text(json.dumps(st))
+            check(*args)
+            rec['owner']['namespace'] = 'other PID namespace'
+            state.write_text(json.dumps(st))
+            with self.assertRaisesRegex(check.__globals__['Deny'], 'PID namespace'):
+                check(*args)
+            rec['owner']['namespace'] = os.readlink('/proc/self/ns/pid')
+            self.stop_owner()
+            state.write_text(json.dumps(st))
+            with self.assertRaisesRegex(check.__globals__['Deny'], 'Codex client'):
+                check(*args)
+
+    def test_default_hook_paths(self):
+        gate = runpy.run_path(str(Path(h.__file__).parent / 'push-gate' / 'claude-push-gate'))
+        check = gate['check_hooks']
+        hooks = self.root / 'hooks'
+        hooks.mkdir()
+        def repo_config(_, command, *args):
+            return str(self.root) if command == 'rev-parse' else None
+        with patch.dict(check.__globals__, git=repo_config):
+            check(str(self.root))
+            for name in ('pre-push', 'reference-transaction'):
+                hook = hooks / name
+                hook.symlink_to(self.root / 'inert')
+                with self.assertRaises(gate['Deny']):
+                    check(str(self.root))
+                hook.unlink()
+        with patch.dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='hook.example.event',
+                        GIT_CONFIG_VALUE_0='reference-transaction'), self.assertRaisesRegex(gate['Deny'], 'configured hook'):
+            check(str(self.root))
 
 
 if __name__ == '__main__':
