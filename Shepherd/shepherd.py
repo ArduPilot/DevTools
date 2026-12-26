@@ -20,6 +20,7 @@ private to one Claude or Codex session. Commands print JSON. `status` prints a t
   shepherd.py rewritten KEY SHA --from-head PRHEAD    after our own rebase/autosquash: SHA is ours, not user work
   shepherd.py cron [ID]            show / store the loop's cron job id (Claude)
   shepherd.py client               check the Codex client for a new claim, read-only
+  shepherd.py loop ensure|fire|ack reconcile the timer, queue a tick, or acknowledge delivery (Codex)
   shepherd.py list                 tracked PRs as JSON
   shepherd.py release SESSION OWNER/REPO#NNNN [--confirm TOKEN]  release one confirmed orphan
   shepherd.py remove KEY
@@ -61,6 +62,9 @@ STATE_DIR = os.path.expanduser('~/.claude/shepherd')
 STATE_FILE = os.path.join(STATE_DIR, f'{SESSION}.json')
 LOCK_FILE = os.path.join(STATE_DIR, '.lock')
 ALLOW_FILE = os.environ.get('SHEPHERD_ALLOW_FILE') or os.path.expanduser('~/.claude/push_allow_list.jsonl')
+TIMER_HELPER = os.path.expanduser('~/.codex/hooks/shepherd-timer.py')
+TIMER_CODEX = os.path.expanduser('~/.local/bin/codex')
+TIMER_PATH = '/usr/local/bin:/usr/bin:/bin'
 LABEL = 'AIReview'
 BOT = 'AP-Review'
 AI_MARKER = 'AI-generated'
@@ -70,6 +74,7 @@ STATES = ('active', 'blocked', 'done', 'merged', 'stopped')
 CODERS = ('claude', 'codex')
 SWITCH_ROUNDS = 4   # fix rounds before the coder switches from claude to codex
 LIMIT_ROUNDS = 8    # ask after this many, or SWITCH_ROUNDS after a late switch
+TIMER_BUDGET = 20      # seconds of systemd checks per status call; PR_Status allows 60 for all of it
 APPROVAL = ('push_head', 'push_target')  # the Codex push approval a snapshot grants
 
 
@@ -684,12 +689,21 @@ def owned_keys(st, state):
     return [k for k, rec in st['prs'].items() if rec['state'] == state and client_available(st, rec)]
 
 
+def discard_expired_delivery(st):
+    cron = status_cron(st)
+    if 'delivery_id' in cron and not any(client_available(st, r) for r in st['prs'].values()
+                                         if r['state'] in ('active', 'blocked')):
+        for field in ('delivery_id', 'pending', 'retry_delay', 'error'):
+            cron.pop(field, None)
+
+
 def require_live_owner(st, rec):
     if not client_available(st, rec):
         die('Codex claim expired or its owner cannot be verified; resume with a verified client')
 
 
 def renew_claim(st, rec, new_target=False):
+    discard_expired_delivery(st)
     new_claim = new_target or rec.get('state') not in ('active', 'blocked') or legacy_taken_over(SESSION, st, rec)
     if not new_claim and 'owner' not in rec:
         require_live_owner(st, rec)  # legacy claims keep their thread liveness check
@@ -1503,6 +1517,30 @@ def cmd_status(a):
             print('- ' + n)
 
 
+def timer_status(sid):
+    env = os.environ.copy()
+    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    try:
+        status = subprocess.run(['systemctl', '--user', 'is-active', '--quiet', 'shepherd-' + sid + '.timer'],
+                                capture_output=True, timeout=5, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if status.returncode in (3, 4):
+        return False, None
+    if status.returncode != 0:
+        return None, None
+    try:
+        service = subprocess.run(['systemctl', '--user', 'is-failed', '--quiet', 'shepherd-' + sid + '.service'],
+                                 capture_output=True, timeout=5, env=env)
+        if service.returncode == 0:
+            return True, 'last timer service failed'
+        if service.returncode in (1, 3, 4):
+            return True, None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return True, 'could not verify last timer service result'
+
+
 def removed_work(sessions):
     '''when each PR was last worked on under a claim that has since been removed'''
     latest = {}
@@ -1520,6 +1558,7 @@ def status_all(a):
         prune_transcript_cache()
     rows, notes, hidden, data = [], [], 0, []
     writers = writer_locks()
+    timer_budget = TIMER_BUDGET
     sessions = all_sessions()
     removed = removed_work(sessions)
     for sid, st in sessions:
@@ -1529,6 +1568,7 @@ def status_all(a):
         cron = status_cron(st)
         loop_ok = bool(cron)
         error = cron.get('error')
+        check_timer = loop_ok and st.get('host') == 'codex'
         locations = {}
         for key, rec in prs.items():
             if not all(isinstance(rec.get(k), str) for k in ('state', 'url')):
@@ -1546,9 +1586,21 @@ def status_all(a):
                 if live is False and not a.stale:
                     hidden += watched
                     continue
+                if live is not None and check_timer:
+                    if timer_budget > 0:
+                        started = time.monotonic()
+                        loop_ok, service_error = timer_status(sid)
+                        timer_budget -= time.monotonic() - started
+                        error = error or service_error
+                    else:
+                        loop_ok = None
+                    check_timer = False
                 if live and error:
                     notes.append(f'{key}: loop delivery: {error}')
                 loop_flag = '' if live is None else 'loop' if loop_ok else 'no loop'
+                if live is not None and loop_ok is None:
+                    loop_flag = 'timer unverified'
+                    notes.append(f'{key}: cannot verify the timer; run $shepherd status in that session')
                 flags = ', '.join(f for f in (st.get('host', 'claude'), 'this session' if sid == SESSION else '',
                                              loop_flag,
                                              'UNKNOWN' if live is None else '' if live else 'DEAD') if f)
@@ -1630,11 +1682,19 @@ def cmd_set(a):
     st = load()
     key = find_key(st, a.key)
     rec = st['prs'][key]
-    if a.state in ('active', 'blocked'):
+    if a.state == 'active':
         expired = []
         check_claim(key, rec, expired)
         renew_claim(st, rec)
         remember_takeovers(st, expired)
+    elif a.state == 'blocked':
+        if rec['state'] not in ('active', 'blocked'):
+            die(f'{key} needs an existing claim to block')
+        live = claim_live(SESSION, st, rec)
+        # Claude launchers can omit the client PID.
+        if live is False or (live is None and HOST == 'codex'):
+            die(f'{key} claim expired or its owner cannot be verified')
+        check_claim(key, rec)
     elif a.state == 'done':
         require_live_owner(st, rec)
     rec['state'] = a.state
@@ -1724,6 +1784,157 @@ def cmd_rewritten(a):
     log_event(st['prs'][key], f'rewrote local branch to {a.sha[:10]} (unpushed)')
     save(st)
     print(json.dumps({'key': key, 'rewritten': a.sha}))
+
+
+def cmd_loop(a):
+    """Manage one user timer for the owning Codex thread."""
+    need_session()
+    if HOST != 'codex':
+        die('loop requires a Codex session')
+    unit = 'shepherd-' + SESSION
+    timer = unit + '.timer'
+    if a.action == 'ack':
+        with lock():
+            st = load()
+            watching = loop_watching(st)
+            if not a.delivery_id:
+                die('loop ack requires a delivery ID')
+            cron = status_cron(st)
+            accepted = watching and cron.get('delivery_id') == a.delivery_id
+            if accepted:
+                del cron['delivery_id']
+                cron.pop('pending', None)
+                cron.pop('retry_delay', None)
+                cron.pop('error', None)
+                save(st)
+        if accepted:
+            # delivery succeeded, so an earlier queue timeout no longer matters
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(['systemctl', '--user', 'reset-failed', unit + '.service'], capture_output=True,
+                               timeout=60, env=dict(os.environ, PATH=TIMER_PATH))
+        print(json.dumps({'accepted': accepted}))
+        return
+    if a.delivery_id:
+        die('only loop ack takes a delivery ID')
+    # Serialize timer changes for this thread without holding up unrelated sessions.
+    with lock(os.path.join(STATE_DIR, unit + '.lock')):
+        with lock():
+            st = load()
+            watching = loop_watching(st)
+            if a.action == 'fire' and watching:
+                delivery = reserve_delivery(st, timer)
+            else:
+                delivery = None
+        if a.action != 'fire' or not watching:
+            reconcile_timer(a.action, unit, timer, st, watching)
+            return
+    if delivery:
+        queue_delivery(*delivery)
+
+
+def loop_watching(st):
+    lives = [claim_live(SESSION, st, r) for r in st['prs'].values() if r['state'] in ('active', 'blocked')]
+    watching = any(lives)
+    if not watching and None in lives:
+        die('cannot verify the Codex owner; retry with host process visibility')
+    return watching
+
+
+def reserve_delivery(st, timer):
+    if st.get('session') != SESSION or st.get('host') != 'codex':
+        die('timer state does not belong to this Codex thread')
+    if not status_cron(st):
+        st['cron'] = {'id': timer, 'created': now(), 'epoch': int(time.time()),
+                      'helper': TIMER_HELPER, 'path': TIMER_PATH, 'codex': TIMER_CODEX}
+    queued_at = time.time()
+    cron = st['cron']
+    delay = cron.get('retry_delay', 3600)
+    if 'pending' in cron and 0 <= queued_at - cron['pending'] < delay - 60:
+        return
+    if not cron.get('delivery_id'):
+        cron['delivery_id'] = uuid.uuid4().hex
+    # A timeout or interruption can happen after Codex accepted the message.
+    retry = 'pending' in cron
+    cron['retry_delay'] = min(2 * delay, 24 * 3600) if retry else 3600
+    cron['pending'] = queued_at
+    save(st)
+    return cron['delivery_id'], queued_at, retry
+
+
+def queue_delivery(delivery_id, queued_at, retry):
+    error = None
+    try:
+        subprocess.run([TIMER_CODEX, 'queue', '--thread', CODEX_ID, '--message', '$shepherd tick ' + delivery_id],
+                       check=True, timeout=60, env=dict(os.environ, PATH=TIMER_PATH))
+    except (OSError, subprocess.SubprocessError) as e:
+        error = e
+    with lock():
+        st = load()
+        cron = status_cron(st)
+        if cron.get('delivery_id') != delivery_id or cron.get('pending') != queued_at:
+            return  # already acknowledged, replaced or retried
+        if error:
+            if not retry and isinstance(error, (OSError, subprocess.CalledProcessError)):
+                cron.pop('pending')
+                cron.pop('retry_delay')
+            cron['error'] = str(error)
+            save(st)
+            die(f'Codex loop failed: {error}')
+        if cron.pop('error', None) is not None:
+            save(st)
+
+
+def reconcile_timer(action, unit, timer, st, watching):
+    limit = dict(timeout=60, env=dict(os.environ, PATH=TIMER_PATH))
+    try:
+        status = subprocess.run(['systemctl', '--user', 'is-active', timer], stdout=subprocess.PIPE, **limit)
+        if status.returncode not in (0, 3, 4):  # inactive or unknown are normal before creation
+            status.check_returncode()
+        active = status.returncode == 0
+        if action == 'ensure' and watching:
+            cron = status_cron(st)
+            if os.path.islink(TIMER_HELPER) or not os.path.isfile(TIMER_HELPER):
+                die(f'install the trusted timer helper at {TIMER_HELPER} as described in Shepherd/README.md')
+            if not os.path.isfile(TIMER_CODEX) or not os.access(TIMER_CODEX, os.X_OK):
+                die(f'install or link the trusted Codex CLI at {TIMER_CODEX}')
+            settings = dict(id=timer, helper=TIMER_HELPER, path=TIMER_PATH, codex=TIMER_CODEX)
+            if active and any(cron.get(k) != v for k, v in settings.items()):
+                subprocess.run(['systemctl', '--user', 'stop', timer], check=True, **limit)
+                service = subprocess.run(['systemctl', '--user', 'stop', unit + '.service'], **limit)
+                if service.returncode != 5:  # an unloaded transient service is already stopped
+                    service.check_returncode()
+                active = False
+            if not active:
+                subprocess.run(['systemd-run', '--user', '--collect', '--unit', unit,
+                                '--on-calendar=*-*-* *:07,37:00', '--setenv=CODEX_HOME=' + CODEX_HOME,
+                                '--setenv=PATH=' + TIMER_PATH,
+                                '--setenv=SHEPHERD_HOST=codex', '--setenv=CODEX_THREAD_ID=' + CODEX_ID,
+                                '/usr/bin/python3', '-I', TIMER_HELPER, 'loop', 'fire'], check=True, **limit)
+            with lock():
+                st = load()
+                cron = status_cron(st)
+                if any(cron.get(k) != v for k, v in settings.items()):
+                    cron.update(settings, created=now(), epoch=int(time.time()))
+                    st['cron'] = cron
+                    save(st)
+            if active and not cron.get('error'):
+                result = subprocess.run(['systemctl', '--user', 'is-failed', unit + '.service'],
+                                        capture_output=True, text=True, **limit)
+                if result.returncode == 0:
+                    die(f'last timer service failed; inspect journalctl --user -u {unit}.service')
+                if result.returncode not in (1, 3, 4):
+                    result.check_returncode()
+        else:
+            if active:
+                subprocess.run(['systemctl', '--user', 'stop', timer], check=True, **limit)
+            with lock():
+                st = load()
+                if st.get('cron'):
+                    st['cron'] = None
+                    save(st)
+    except (OSError, subprocess.SubprocessError) as e:
+        die(f'Codex loop failed: {e}')
+    print(json.dumps({'cron': st.get('cron')}))
 
 
 def cmd_cron(a):
@@ -1844,6 +2055,9 @@ def main():
     p.add_argument('key')
     p.add_argument('sha')
     p.add_argument('--from-head', required=True)
+    p = sub.add_parser('loop')
+    p.add_argument('action', choices=('ensure', 'fire', 'ack'))
+    p.add_argument('delivery_id', nargs='?')
     sub.add_parser('cron').add_argument('id', nargs='?')
     sub.add_parser('client')
     sub.add_parser('list')

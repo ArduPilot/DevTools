@@ -34,7 +34,7 @@ class HostTests(unittest.TestCase):
         settings = patch.multiple(h, STATE_DIR=tmp.name, LOCK_FILE=str(self.root / '.lock'),
                                   STATE_FILE=str(self.statefile), HOST='codex', SESSION=self.sid,
                                   process_dirs=self.process_dirs,
-                                  CODEX_HOME=tmp.name, CODEX_ID='test')
+                                  CODEX_HOME=tmp.name, CODEX_ID='test', TIMER_CODEX='/bin/true')
         settings.start()
         self.addCleanup(settings.stop)
         self.key = 'owner/repo#1'
@@ -133,6 +133,10 @@ class HostTests(unittest.TestCase):
                                   (h.cmd_set, Namespace(key=self.key, state='active', question=None, note=None))]:
                 with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock):
                     command(args)
+            with patch.object(h, 'TIMER_HELPER', h.__file__), \
+                    patch.object(h.subprocess, 'run', side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
+                        cmd, 3 if 'is-active' in cmd else 0)):
+                h.cmd_loop(Namespace(action='ensure', delivery_id=None))
             h.cmd_status(Namespace(json=False, all=False, cached=True))
         self.assertNotIn('owner', h.load()['prs'][self.key])
         self.assertTrue(h.claim_live(self.sid, h.load(), h.load()['prs'][self.key]))
@@ -320,6 +324,55 @@ class HostTests(unittest.TestCase):
             self.assertNotIn('rewritten', rec)
             self.assertNotIn('rewritten_from', rec)
 
+    def test_reclaim_expires_old_delivery(self):
+        st = h.load()
+        st['prs'][self.key]['owner']['start'] = '0'
+        st['cron'] = dict(id='timer', delivery_id='expired', pending=1)
+        h.save(st)
+        with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                contextlib.redirect_stdout(io.StringIO()):
+            h.cmd_set(Namespace(key=self.key, state='active', question=None, note=None))
+        st = h.load()
+        self.assertTrue(h.owner_live(st['prs'][self.key]['owner']))
+        self.assertEqual(st['cron'], {'id': 'timer'})
+
+    def test_block_requires_existing_live_claim(self):
+        args = Namespace(key=self.key, state='blocked', question='Continue?', note=None)
+        st = h.load()
+        rec = st['prs'][self.key]
+        start = rec['owner']['start']
+        for state in ('stopped', 'done', 'merged', 'active', 'blocked'):
+            rec['state'] = state
+            if state in ('active', 'blocked'):
+                rec['owner']['start'] = '0'
+            h.save(st)
+            with self.subTest(state=state), h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock):
+                with self.assertRaises(h.Die):
+                    h.cmd_set(args)
+                self.assertEqual(h.load(), st)
+        rec['state'] = 'active'
+        rec['owner']['start'] = start
+        h.save(st)
+        with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                contextlib.redirect_stdout(io.StringIO()):
+            h.cmd_set(args)
+        blocked = h.load()['prs'][self.key]
+        self.assertEqual((blocked['state'], blocked['question']), ('blocked', args.question))
+        self.assertEqual(blocked['owner'], rec['owner'])
+
+    def test_block_does_not_revive_expired_claude_claim(self):
+        key = 'owner/repo#2'
+        st = dict(prs={key: dict(state='active', dir=str(self.root), branch='claude')})
+        with patch.multiple(h, HOST='claude', SESSION='claude', STATE_FILE=self.root / 'claude.json'), \
+                patch.dict(os.environ, CLAUDE_PID=str(os.getpid())):
+            h.save(st)
+            st['pid_start'] = 'previous process'
+            h.write_state(h.STATE_FILE, st)
+            with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                    self.assertRaisesRegex(h.Die, 'expired'):
+                h.cmd_set(Namespace(key=key, state='blocked', question='Continue?', note=None))
+            self.assertEqual(h.load(), st)
+
     def test_unverifiable_owner_blocks_work_and_takeover(self):
         st = h.load()
         rec = st['prs'][self.key]
@@ -347,6 +400,11 @@ class HostTests(unittest.TestCase):
                 h.check_claim(self.key, rec)
             with self.assertRaisesRegex(h.Die, 'shepherded'):
                 h.check_claim('other/repo#2', rec)
+        with patch.object(h.subprocess, 'run') as run:
+            for action in ('ensure', 'fire', 'ack'):
+                with self.assertRaisesRegex(h.Die, 'process visibility'):
+                    h.cmd_loop(Namespace(action=action, delivery_id=None))
+            run.assert_not_called()
         self.assertEqual(h.owned_keys(st, 'blocked'), [])
 
     def test_mixed_legacy_and_expired_claims(self):
@@ -384,6 +442,7 @@ class HostTests(unittest.TestCase):
         st['prs'][old] = legacy
         h.save(st)
         Path(h.writer_path(self.sid, self.root)).unlink()
+        self.assertTrue(h.loop_watching(st))
         with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
                 patch.object(h, 'gh_json', return_value={'state': 'OPEN'}) as lookup, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
@@ -464,6 +523,24 @@ class HostTests(unittest.TestCase):
         self.assertTrue(h.claim_live(self.sid, st, st['prs'][self.key]))
         os.utime(rollout, (0, 0))
         self.assertIsNone(h.claim_live(self.sid, st, st['prs'][self.key]))
+
+    def test_expired_legacy_loop(self):
+        st = h.load()
+        del st['prs'][self.key]['owner']
+        st['cron'] = dict(id='timer', delivery_id='expired', pending=1)
+        h.save(st)
+        self.stop_owner()
+        Path(h.writer_path(self.sid, self.root)).unlink()
+        with patch.object(h.subprocess, 'run', return_value=subprocess.CompletedProcess([], 3)) as system:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                h.cmd_loop(Namespace(action='ack', delivery_id='expired'))
+            self.assertFalse(json.loads(output.getvalue())['accepted'])
+            system.assert_not_called()
+            self.assertEqual(h.load()['cron'], st['cron'])
+            with contextlib.redirect_stdout(io.StringIO()):
+                h.cmd_loop(Namespace(action='ensure', delivery_id=None))
+            self.assertIsNone(h.load()['cron'])
+            self.assertEqual([call.args[0][2] for call in system.call_args_list], ['is-active'])
 
     def test_legacy_writer_visibility(self):
         st = h.load()
@@ -567,6 +644,30 @@ class HostTests(unittest.TestCase):
             h.cmd_status(Namespace(json=False, all=False, cached=True))
         self.assertIn(self.key, output.getvalue())
         self.assertEqual(h.load(), st)
+
+    def test_ensure_repairs_malformed_cron(self):
+        for code in (0, 3):
+            st = h.load()
+            st['cron'] = ['broken']
+            h.write_state(self.statefile, st)
+            with patch.object(h, 'TIMER_HELPER', h.__file__), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(h.subprocess, 'run', return_value=subprocess.CompletedProcess([], code)) as system:
+                h.cmd_loop(Namespace(action='ensure', delivery_id=None))
+            self.assertEqual(system.call_args.args[0][0], 'systemd-run')
+            self.assertEqual(h.load()['cron']['id'], 'shepherd-codex-test.timer')
+
+    def test_delivery_repairs_malformed_cron(self):
+        st = h.load()
+        st['cron'] = ['broken']
+        h.write_state(self.statefile, st)
+        with patch.object(h.subprocess, 'run') as queue:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                h.cmd_loop(Namespace(action='ack', delivery_id='old'))
+            self.assertFalse(json.loads(output.getvalue())['accepted'])
+            h.cmd_loop(Namespace(action='fire', delivery_id=None))
+            cron = h.load()['cron']
+            self.assertEqual(cron['id'], 'shepherd-codex-test.timer')
+            self.assertEqual(queue.call_args.args[0][-1], '$shepherd tick ' + cron['delivery_id'])
 
     def test_status_skips_incomplete_records(self):
         valid = 'owner/repo#4'
@@ -900,6 +1001,211 @@ class HostTests(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         self.assertIn('SHEPHERD_HOST', json.loads(run.stdout)['error'])
         self.assertEqual(list(self.root.glob('.claude/shepherd/*.json')), [])
+
+    def test_timer_lifecycle(self):
+        active = True  # migrate an existing checkout-based timer
+        calls = []
+        home = self.root / 'home'
+        home.symlink_to(self.root, target_is_directory=True)
+        installed = home / 'installed.py'
+        installed.touch()
+
+        def loop(action, delivery_id=None):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                h.cmd_loop(Namespace(action=action, delivery_id=delivery_id))
+            if action == 'ack':
+                return json.loads(output.getvalue())['accepted']
+            if action == 'ensure':
+                return json.loads(output.getvalue())['cron']
+
+        def system(argv, **kwargs):
+            nonlocal active
+            with open(h.LOCK_FILE) as f:
+                h.fcntl.flock(f, h.fcntl.LOCK_EX | h.fcntl.LOCK_NB)
+            calls.append(argv)
+            if argv[0] == 'systemd-run':
+                active = True
+            elif 'is-failed' in argv:
+                return subprocess.CompletedProcess(argv, 1)
+            elif 'stop' in argv:
+                if argv[-1].endswith('.service'):
+                    self.assertFalse(active)
+                    return subprocess.CompletedProcess(argv, 5)
+                active = False
+                return subprocess.CompletedProcess(argv, 0)
+            elif 'queue' in argv:
+                self.assertEqual(kwargs['env']['PATH'], h.TIMER_PATH)
+            return subprocess.CompletedProcess(argv, 0 if active else 3)
+
+        with patch.object(h.subprocess, 'run', side_effect=system), patch.object(h, 'TIMER_HELPER', str(installed)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            linked = home / 'linked.py'
+            linked.symlink_to(installed)
+            with patch.object(h, 'TIMER_HELPER', str(linked)), self.assertRaises(h.Die):
+                loop('ensure')
+            self.assertTrue(active)
+            loop('ensure')
+            with patch.dict(os.environ, PATH=str(self.root)):
+                loop('ensure')
+            self.assertIn(['systemctl', '--user', 'stop', 'shepherd-codex-test.service'], calls)
+            self.assertEqual(sum(cmd[0] == 'systemd-run' for cmd in calls), 1)
+            self.assertIn(str(installed), next(cmd for cmd in calls if cmd[0] == 'systemd-run'))
+            self.assertIn('--setenv=PATH=' + h.load()['cron']['path'],
+                          next(cmd for cmd in calls if cmd[0] == 'systemd-run'))
+            self.assertEqual(h.load()['cron']['id'], 'shepherd-codex-test.timer')
+            with patch.object(h.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+                with self.assertRaisesRegex(h.Die, 'last timer service failed'):
+                    loop('ensure')
+            for error in (FileNotFoundError('missing codex'), subprocess.CalledProcessError(1, 'codex')):
+                with patch.object(h.subprocess, 'run', side_effect=error), self.assertRaises(h.Die):
+                    loop('fire')
+                self.assertNotIn('pending', h.load()['cron'])
+                self.assertNotIn('retry_delay', h.load()['cron'])
+            with patch.object(h.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+                self.assertEqual(loop('ensure')['error'], h.load()['cron']['error'])
+            loop('fire')
+            delivery = h.load()['cron']['delivery_id']
+            message = [h.TIMER_CODEX, 'queue', '--thread', 'test', '--message', '$shepherd tick ' + delivery]
+            self.assertEqual(calls[-1], message)
+            loop('fire')
+            self.assertEqual(sum(cmd[0] == h.TIMER_CODEX for cmd in calls), 1)
+            queued = h.load()['cron']['pending']
+            with patch.object(h.time, 'time', return_value=queued + 3539):
+                loop('fire')
+            self.assertEqual(sum(cmd[0] == h.TIMER_CODEX for cmd in calls), 1)
+            with patch.object(h.time, 'time', return_value=queued + 3540), \
+                    patch.object(h.subprocess, 'run', side_effect=subprocess.TimeoutExpired('codex', 60)), \
+                    self.assertRaises(h.Die):
+                loop('fire')
+            self.assertEqual(h.load()['cron']['retry_delay'], 7200)
+            with patch.object(h.time, 'time', return_value=queued + 3540 + 7139):
+                loop('fire')
+            with patch.object(h.time, 'time', return_value=queued + 3540 + 7140):
+                loop('fire')
+            self.assertEqual(sum(cmd[0] == h.TIMER_CODEX for cmd in calls), 2)
+            self.assertEqual(calls[-1], message)
+            st = h.load()
+            del st['cron']['helper']
+            h.save(st)
+            loop('ensure')
+            self.assertTrue(loop('ack', delivery))
+            reset = ['systemctl', '--user', 'reset-failed', 'shepherd-codex-test.service']
+            self.assertEqual(calls[-1], reset)
+            self.assertFalse(loop('ack', delivery))
+            self.assertEqual(calls.count(reset), 1)
+            loop('fire')
+            self.assertEqual(sum(cmd[0] == h.TIMER_CODEX for cmd in calls), 3)
+            next_delivery = h.load()['cron']['delivery_id']
+            self.assertNotEqual(next_delivery, delivery)
+            self.assertFalse(loop('ack', delivery))
+            self.assertTrue(loop('ack', next_delivery))
+            self.stop_owner()
+            loop('fire')
+            self.assertFalse(active)
+            self.assertIsNone(h.load()['cron'])
+
+    def test_failed_retry_keeps_delivery_backoff(self):
+        fire = Namespace(action='fire', delivery_id=None)
+        with patch.object(h.subprocess, 'run', side_effect=subprocess.TimeoutExpired('codex', 60)), \
+                self.assertRaises(h.Die):
+            h.cmd_loop(fire)
+        cron = h.load()['cron']
+        retry = cron['pending'] + 3600
+        with patch.object(h.time, 'time', return_value=retry), \
+                patch.object(h.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'codex')), \
+                self.assertRaises(h.Die):
+            h.cmd_loop(fire)
+        after = h.load()['cron']
+        self.assertEqual(after['delivery_id'], cron['delivery_id'])
+        self.assertEqual((after['pending'], after['retry_delay']), (retry, 7200))
+        with patch.object(h.time, 'time', return_value=retry + 1800), patch.object(h.subprocess, 'run') as queue:
+            h.cmd_loop(fire)
+            queue.assert_not_called()
+
+    def test_ack_during_queue(self):
+        def queue(argv, **kwargs):
+            with open(h.LOCK_FILE) as f:
+                h.fcntl.flock(f, h.fcntl.LOCK_EX | h.fcntl.LOCK_NB)
+            if argv[0] == 'systemctl':
+                raise subprocess.TimeoutExpired('systemctl', 60)  # must not undo the acknowledgement
+            delivery = h.load()['cron']['delivery_id']
+            h.cmd_loop(Namespace(action='ack', delivery_id=delivery))
+            raise subprocess.TimeoutExpired('codex', 60)
+
+        with patch.object(h.subprocess, 'run', side_effect=queue), contextlib.redirect_stdout(io.StringIO()):
+            h.cmd_loop(Namespace(action='fire', delivery_id=None))
+        cron = h.load()['cron']
+        self.assertNotIn('pending', cron)
+        self.assertNotIn('error', cron)
+        self.assertEqual((cron['path'], cron['codex']), (h.TIMER_PATH, h.TIMER_CODEX))
+
+    def test_dashboard_timer_health(self):
+        st = h.load()
+        st['cron'] = {'id': 'shepherd-codex-test.timer'}
+        h.save(st)
+        for codes, expected, saved, reported in (
+                ([0, 1], True, 'queue failed', 'queue failed'),
+                ([0, 0], True, None, 'last timer service failed'),
+                ([0, 2], True, None, 'could not verify last timer service result'),
+                ([3], False, None, None), ([1], None, None, None)):
+            st['cron']['error'] = saved
+            h.save(st)
+            with patch.object(h.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], rc)
+                                                                for rc in codes]) as system, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                h.status_all(Namespace(json=True, cached=True, stale=False, done=False))
+            for call in system.call_args_list:
+                self.assertEqual(call.kwargs['env']['XDG_RUNTIME_DIR'],
+                                 os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'))
+            self.assertIn(st['cron']['id'], system.call_args_list[0].args[0])
+            data = json.loads(output.getvalue())
+            self.assertEqual(data['prs'][0]['delivery_error'], reported)
+            self.assertIs(data['prs'][0]['loop'], expected)
+            self.assertEqual(any('no working loop' in note for note in data['notes']), expected is False)
+
+    def test_dead_session_with_active_timer(self):
+        st = h.load()
+        st['cron'] = {'id': 'recorded'}
+        h.save(st)
+        self.stop_owner()
+        with patch.object(h, 'timer_status', return_value=(True, None)), contextlib.redirect_stdout(io.StringIO()) as out:
+            h.status_all(Namespace(json=True, cached=True, stale=True, done=False))
+        row, = json.loads(out.getvalue())['prs']
+        self.assertIs(row['loop'], True)
+        self.assertIs(row['live'], False)
+
+    def test_timer_checks_are_bounded(self):
+        st = h.load()
+        st['cron'] = {'id': 'recorded'}
+        h.save(st)
+        other = dict(h.load(), session='codex-second')
+        other['prs'] = {'owner/repo#2': other['prs'][self.key]}
+        (self.root / 'codex-second.json').write_text(json.dumps(other))
+        def slow(_):
+            time.sleep(1.1)
+            return True, None
+        with patch.object(h, 'TIMER_BUDGET', 1), patch.object(h, 'timer_status', side_effect=slow) as check, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            h.status_all(Namespace(json=True, cached=True, stale=True, done=True))
+        check.assert_called_once_with(self.sid)
+        self.assertEqual([p['loop'] for p in json.loads(out.getvalue())['prs']], [True, None])
+
+    def test_slow_lookup_does_not_spend_timer_budget(self):
+        st = h.load()
+        st['cron'] = {'id': 'recorded'}
+        h.save(st)
+        other = dict(st, session='codex-second', prs={'owner/repo#2': st['prs'][self.key]})
+        with patch.object(h, 'all_sessions', return_value=[(self.sid, st), (other['session'], other)]), \
+                patch.object(h.time, 'monotonic', return_value=0) as clock, \
+                patch.object(h, 'timer_status', return_value=(True, None)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            def slow_lookup(key):
+                clock.return_value += h.TIMER_BUDGET + 1
+                raise h.Die('lookup timed out')
+            with patch.object(h, 'resolve', side_effect=slow_lookup) as lookup:
+                h.status_all(Namespace(json=True, cached=False, stale=False, done=False))
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual([p['loop'] for p in json.loads(out.getvalue())['prs']], [True, True])
 
     def test_removed_claim_supersedes_older_done(self):
         st = h.load()
