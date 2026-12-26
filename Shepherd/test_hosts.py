@@ -1,0 +1,975 @@
+"""Cross-host ownership and status regressions. Uses only temporary local state."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from argparse import Namespace
+from unittest.mock import patch
+
+import shepherd as h
+
+
+class HostTests(unittest.TestCase):
+    wait_script = 'echo ready >&2; read -r line'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cache = patch.dict(os.environ, XDG_CACHE_HOME=tmp.name, SHEPHERD_CODEX_PID='',
+                           GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                           SHEPHERD_SCRATCH=os.path.join(tmp.name, 'new', 'scratch'))
+        cache.start()
+        self.addCleanup(cache.stop)
+        self.root = Path(tmp.name)
+        self.sid = 'codex-test'
+        self.statefile = self.root / (self.sid + '.json')
+        self.clients = []
+        settings = patch.multiple(h, STATE_DIR=tmp.name, LOCK_FILE=str(self.root / '.lock'),
+                                  STATE_FILE=str(self.statefile), HOST='codex', SESSION=self.sid,
+                                  process_dirs=self.process_dirs,
+                                  CODEX_HOME=tmp.name, CODEX_ID='test')
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.key = 'owner/repo#1'
+        rec = {'state': 'blocked', 'branch': 'fix', 'dir': tmp.name, 'url': 'https://github.com/' + self.key}
+        lockfile = Path(h.writer_path(self.sid, tmp.name))
+        lockfile.parent.mkdir()
+        # Use a separate executable so the writer cannot match a resumed bash client.
+        binary = self.root / 'bin' / 'codex'
+        binary.parent.mkdir()
+        shutil.copy('/bin/bash', binary)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.owner = stack.enter_context(self.client(['flock', '-F', lockfile, binary, '-c', self.wait_script]))
+        executable = patch.object(h.shutil, 'which', return_value=binary)
+        executable.start()
+        self.addCleanup(executable.stop)
+        st = {'session': self.sid, 'prs': {self.key: rec}, 'cron': None}
+        h.bind_codex_owner(rec, new_claim=True)
+        h.save(st)
+
+    @contextlib.contextmanager
+    def client(self, args, stdin=subprocess.PIPE, **kwargs):
+        with subprocess.Popen(args, stdin=stdin, stderr=subprocess.PIPE, **kwargs) as client:
+            try:
+                self.assertEqual(client.stderr.readline(), b'ready\n')
+                self.clients.append(client)
+                yield client
+            finally:
+                client.terminate()
+
+    def process_dirs(self):
+        return (Path(f'/proc/{p.pid}') for p in self.clients if p.poll() is None)
+
+    def stop_owner(self):
+        self.owner.stdin.close()
+        self.owner.wait()
+
+    def test_owner_exit_and_pid_reuse(self):
+        st = h.load()
+        self.assertTrue(h.claim_live(self.sid, st, st['prs'][self.key]))
+        readlink = os.readlink
+        def different_namespace(path):
+            return 'child namespace' if path == f'/proc/{self.owner.pid}/ns/pid' else readlink(path)
+        with patch.object(os, 'readlink', side_effect=different_namespace):
+            self.assertIs(h.claim_live(self.sid, st, st['prs'][self.key]), False)
+        def other_user(path):
+            if path == f'/proc/{self.owner.pid}/ns/pid':
+                raise PermissionError
+            return readlink(path)
+        with patch.object(os, 'readlink', side_effect=other_user):
+            self.assertIsNone(h.claim_live(self.sid, st, st['prs'][self.key]))
+            st['prs'][self.key]['owner']['start'] = '0'
+            self.assertIs(h.claim_live(self.sid, st, st['prs'][self.key]), False)
+        self.assertFalse(h.claim_live(self.sid, st, st['prs'][self.key]))
+        self.stop_owner()
+        self.assertFalse(h.claim_live(self.sid, h.load(), h.load()['prs'][self.key]))
+
+    def test_installed_codex_executables(self):
+        releases = self.root / 'standalone' / 'releases'
+        npm = self.root / 'node_modules' / '@openai' / 'codex'
+        machine = os.uname().machine
+        current = releases / 'new' / 'bin' / 'codex'
+        launcher = npm / 'bin' / 'codex.js'
+        for path in (current, launcher):
+            path.parent.mkdir(parents=True)
+            path.touch()
+        for command, binary, expected in (
+                (current, releases / 'old' / 'bin' / 'codex', True),
+                (launcher, npm / 'vendor' / (machine + '-unknown-linux-musl') / 'bin' / 'codex',
+                 machine in ('x86_64', 'aarch64')),
+                (launcher, self.root / 'unrelated' / 'codex', False)):
+            binary.parent.mkdir(parents=True)
+            shutil.copy('/bin/bash', binary)
+            with self.client([binary, '-c', self.wait_script]) as client, \
+                    patch.object(h.shutil, 'which', return_value=command):
+                proc = f'/proc/{client.pid}'
+                self.assertEqual(h.codex_executable(proc), expected)
+                binary.unlink()
+                self.assertEqual(h.codex_executable(proc), expected)
+
+    def test_shared_writer_start_resume_and_status(self):
+        st = h.load()
+        del st['prs'][self.key]['owner']
+        h.save(st)
+        info = dict(key=self.key, repo='owner/repo', number=1, title='Title', url='url',
+                    head='a' * 40, errors=[], local=dict(dir=str(self.root), branch='fix', remote='fork'))
+        with patch.object(h, 'codex_client', return_value=None), patch.object(h, 'resolve', return_value=(info, {})), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(h, 'resolve', return_value=(dict(info, key='owner/repo#2', errors=[],
+                                                              local=dict(info['local'], branch='new')), {})), \
+                    h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), self.assertRaises(SystemExit) as refusal:
+                h.cmd_add(Namespace(spec='owner/repo#2'))
+            self.assertEqual(refusal.exception.code, 2)
+            self.assertNotIn('owner/repo#2', h.load()['prs'])
+            for command, args in [(h.cmd_add, Namespace(spec=self.key)),
+                                  (h.cmd_set, Namespace(key=self.key, state='active', question=None, note=None))]:
+                with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock):
+                    command(args)
+            h.cmd_status(Namespace(json=False, all=False, cached=True))
+        self.assertNotIn('owner', h.load()['prs'][self.key])
+        self.assertTrue(h.claim_live(self.sid, h.load(), h.load()['prs'][self.key]))
+        self.stop_owner()
+        Path(h.writer_path(self.sid, self.root)).unlink()
+        self.assertFalse(h.claim_live(self.sid, h.load(), h.load()['prs'][self.key]))
+
+    def test_explicit_resume_client(self):
+        # Keep a process with the client argument layout alive until stdin closes.
+        (self.root / 'resume').write_text(self.wait_script + '\n')
+        bash = '/bin/bash'
+        with self.client(['codex', 'resume', 'test'], executable=bash, cwd=self.root,
+                         env=dict(os.environ, CODEX_HOME=str(self.root))) as client:
+            with patch.object(h.shutil, 'which', return_value=bash), \
+                    patch.dict(os.environ, SHEPHERD_CODEX_PID=str(client.pid)):
+                st = {'prs': {}}
+                h.bind_codex_owner(st, new_claim=True)
+                self.assertEqual(st['owner']['pid'], client.pid)
+                with patch.dict(os.environ, SHEPHERD_CODEX_PID=''):
+                    self.clients.append(client)  # a second sighting of the same process
+                    discovered = {}
+                    h.bind_codex_owner(discovered, new_claim=True)
+                    self.assertEqual(discovered['owner'], st['owner'])
+                    with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                            self.assertRaisesRegex(h.Die, 'another live Codex client'):
+                        h.cmd_set(Namespace(key=self.key, state='active', question=None, note=None))
+                    self.assertEqual(h.load()['prs'][self.key]['state'], 'blocked')
+                    reused = dict(st['owner'], start='0')
+                    with patch.object(h, 'codex_client', side_effect=[st['owner'], reused]), \
+                            self.assertRaisesRegex(h.Die, 'multiple Codex clients'):
+                        h.attached_client(None)
+                with patch.object(h, 'CODEX_HOME', str(self.root.parent)), self.assertRaises(h.Die):
+                    h.bind_codex_owner({}, new_claim=True)
+                with patch.object(h, 'CODEX_HOME', str(self.root.parent)), self.assertRaisesRegex(h.Die, 'CODEX_HOME'):
+                    h.load()
+                with self.assertRaisesRegex(h.Die, 'another live Codex client'):
+                    h.bind_codex_owner(h.load()['prs'][self.key])
+                rec = h.load()['prs'][self.key]
+                rec['state'] = 'stopped'
+                h.bind_codex_owner(rec, new_claim=True)
+                self.assertEqual(rec['owner']['pid'], client.pid)
+                with patch.object(h, 'CODEX_ID', 'different'), self.assertRaises(h.Die):
+                    h.bind_codex_owner(st, new_claim=True)
+                with patch.dict(os.environ, SHEPHERD_CODEX_PID=str(self.owner.pid)), self.assertRaises(h.Die):
+                    h.bind_codex_owner(st, new_claim=True)
+        # The thread's original writer still holds its lock after the explicit client exited.
+        self.assertTrue(h.writer_pid(h.writer_path(self.sid, h.CODEX_HOME)))
+        self.assertFalse(h.owner_live(st['owner']))
+
+    def test_resume_arguments(self):
+        for args in ('resume test', '--no-alt-screen resume test', 'resume --no-alt-screen test',
+                     '--dangerously-bypass-approvals-and-sandbox resume test',
+                     '--oss --local-provider ollama resume test', '--image=photo.png resume test',
+                     '-i photo.png other.png --no-alt-screen resume test', '-iphoto.png resume test',
+                     '-p work --cd=/tmp resume -m model test prompt', 'resume test --no-alt-screen'):
+            with self.subTest(args=args):
+                self.assertTrue(h.resumes_thread([b'codex'] + args.encode().split()))
+        for args in ('resume', 'resume --last test', 'resume other test', 'resume test --remote unix://',
+                     '--remote unix:// resume test', 'exec resume test', 'other resume test',
+                     '--image photo.png resume test', 'resume -i photo.png test', '--local-provider resume test',
+                     '--oss --cloud resume test', '--unknown resume test',
+                     '--profile resume test', 'resume --model test', 'resume test-more', '-- resume test'):
+            with self.subTest(args=args):
+                self.assertFalse(h.resumes_thread([b'codex'] + args.encode().split()))
+
+    def test_client_location(self):
+        # A shared server can inherit a different terminal's buffer. Keep the
+        # verified client's location separate for each PR even in one thread.
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty = os.ttyname(slave)[len('/dev/'):]
+        buffer = '*codex:/work/project/:default*'
+        env = dict(os.environ, CODEX_HOME=str(self.root), CODEX_BUFFER_NAME=buffer)
+        before = self.statefile.read_bytes()
+        with self.client(['codex', '-c', self.wait_script, 'resume', '--no-alt-screen', 'test'],
+                         executable='/bin/bash', stdin=slave, env=env) as client, \
+                patch.object(h.shutil, 'which', return_value='/bin/bash'), \
+                patch.dict(os.environ, CODEX_BUFFER_NAME='other terminal'):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                h.cmd_client(None)
+            self.assertEqual(json.loads(out.getvalue()), dict(thread='test', pid=client.pid, tty=tty, buffer=buffer))
+            self.assertEqual(self.statefile.read_bytes(), before)
+            st = h.load()
+            rec = dict(st['prs'][self.key], branch='other')
+            del rec['owner']
+            h.bind_codex_owner(rec, new_claim=True)
+            st['prs']['owner/repo#2'] = rec
+            h.save(st)
+            self.assertEqual(h.session_label(self.sid, st, rec), '/work/project')
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                h.status_all(Namespace(json=True, cached=True, stale=True, done=False))
+            first, second = json.loads(out.getvalue())['prs']
+            self.assertNotEqual(first['where']['buffer'], buffer)
+            self.assertEqual(second['where']['buffer'], buffer)
+            self.assertEqual(second['where']['tty'], tty)
+        self.assertIsNone(h.client_location(rec['owner'], True)['tty'])
+
+    def test_client_help_on_shared_server(self):
+        with patch.object(h, 'codex_client', return_value=None), self.assertRaises(h.Die) as error:
+            h.cmd_client(None)
+        self.assertIn(f'CODEX_HOME={self.root} codex resume test', str(error.exception))
+        self.assertIn('codex --no-daemon', str(error.exception))
+
+    def test_shared_server_fresh_terminal(self):
+        self.stop_owner()
+        rollout = self.root / 'sessions/2026/12/24/rollout-now-test.jsonl'
+        trace = self.root / 'log/tui/terminal.1.log'
+        for path in (rollout, trace):
+            path.parent.mkdir(parents=True)
+        stamp = h.datetime.datetime.now(h.datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        message = dict(type='response_item', timestamp=stamp, payload=dict(
+            type='message', role='assistant', phase='commentary',
+            content=[dict(type='output_text', text='Checking thread test')]))
+        rollout.write_text(json.dumps(message) + '\n')
+        trace.write_text(f'{stamp} TRACE push_delta: "Checking thread "\n{stamp} TRACE push_delta: "test"\n')
+        (self.root / 'app-server').write_text(self.wait_script + '\n')
+        env = dict(os.environ, CODEX_HOME=str(self.root))
+        def terminal(log):
+            return self.client(['codex', '-c', self.wait_script], executable='/bin/bash', env=env, stdout=log)
+        with patch.object(h.shutil, 'which', return_value='/bin/bash'), \
+                self.client(['codex', 'app-server'], executable='/bin/bash', cwd=self.root) as server, \
+                patch.object(h, 'writer_pid', return_value=server.pid), trace.open('a') as log, \
+                terminal(log) as client:
+            rec = {}
+            h.bind_codex_owner(rec, new_claim=True)
+            self.assertEqual(rec['owner']['pid'], client.pid)
+            with terminal(log) as second:
+                with self.assertRaisesRegex(h.Die, 'multiple Codex clients'):
+                    h.bind_codex_owner({}, new_claim=True)
+                with patch.dict(os.environ, SHEPHERD_CODEX_PID=str(second.pid)):
+                    selected = {}
+                    h.bind_codex_owner(selected, new_claim=True)
+                    self.assertEqual(selected['owner']['pid'], second.pid)
+            with patch.object(h.time, 'time', return_value=time.time() + 610), self.assertRaises(h.Die):
+                h.bind_codex_owner({}, new_claim=True)
+            trace.write_text(f'{stamp} TRACE push_delta: "Checking thread other"\n')
+            with self.assertRaises(h.Die):
+                h.bind_codex_owner({}, new_claim=True)
+            trace.write_text(f'{stamp} TRACE push_delta: "Checking thread test"\n')
+            with rollout.open('a') as f:
+                print(json.dumps(dict(type='event_msg', payload=dict(type='task_complete'))), file=f)
+            with self.assertRaises(h.Die):
+                h.bind_codex_owner({}, new_claim=True)
+            self.assertTrue(h.owner_live(rec['owner']))
+            client.stdin.close()
+            client.wait()
+            self.assertFalse(h.owner_live(rec['owner']))
+            self.assertIsNone(server.poll())
+
+    def test_new_and_released_claim_require_client(self):
+        key = 'owner/repo#2'
+        info = dict(key=key, repo='owner/repo', number=2, title='Second', url='url', errors=[], head='a' * 40,
+                    local=dict(dir=str(self.root), branch='second', remote='fork'))
+        with patch.object(h, 'resolve', return_value=(info, {})), contextlib.redirect_stdout(io.StringIO()):
+            with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock):
+                h.cmd_add(Namespace(spec=key))
+            st = h.load()
+            rec = st['prs'][key]
+            self.assertEqual(rec['owner']['pid'], self.owner.pid)
+            rec['state'] = 'stopped'
+            del rec['owner']  # a previously released legacy record also needs a new claim
+            h.save(st)
+            with patch.object(h, 'codex_client', return_value=None), h.lock() as claim_lock, \
+                    patch.object(h, 'lock', return_value=claim_lock), self.assertRaisesRegex(h.Die, 'verified Codex client'):
+                h.cmd_set(Namespace(key=key, state='active', question=None, note=None))
+            self.assertEqual(h.load()['prs'][key], rec)
+
+    def test_rewrite_stays_with_claimed_checkout(self):
+        st = h.load()
+        head, rewrite = 'a' * 40, 'b' * 40
+        st['prs'][self.key].update(remote='fork', rewritten=rewrite, rewritten_from=head)
+        h.save(st)
+        local = dict(dir=str(self.root), branch='fix', remote='fork', local_head=rewrite)
+        info = dict(key=self.key, repo='owner/repo', number=1, title='Title', url='url',
+                    head=head, errors=[], local=local)
+        with patch.object(h, 'resolve', return_value=(info, {})), contextlib.redirect_stdout(io.StringIO()):
+            for directory, expected in ((self.root, 'rewritten (ours, unpushed)'), (self.root / 'new', 'diverged')):
+                local.update(dir=str(directory), relation='diverged')
+                with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock):
+                    h.cmd_add(Namespace(spec=self.key))
+                rec = h.load()['prs'][self.key]
+                h.ours(rec, info)
+                self.assertEqual(local['relation'], expected)
+            self.assertNotIn('rewritten', rec)
+            self.assertNotIn('rewritten_from', rec)
+
+    def test_unverifiable_owner_blocks_work_and_takeover(self):
+        st = h.load()
+        rec = st['prs'][self.key]
+        rec['owner']['namespace'] = 'other PID namespace'
+        rec.update(push_head='a' * 40, push_target={})
+        h.save(st)
+        self.assertIsNone(h.claim_live(self.sid, st, rec))
+        with self.assertRaises(h.Die), patch.object(h, 'resolve') as resolve:
+            h.snapshot(Namespace(key=self.key))
+        resolve.assert_not_called()
+        # only the earlier push approval is withdrawn
+        for field in h.APPROVAL:
+            del rec[field]
+        rec['snapshot_id'] = h.load()['prs'][self.key]['snapshot_id']
+        self.assertEqual(st, h.load())
+        with patch.object(h, 'boot_id', return_value='another boot'):
+            self.assertIs(h.claim_live(self.sid, st, rec), False)
+            with patch.object(h, 'machine_id', return_value='other host'):
+                self.assertIsNone(h.claim_live(self.sid, st, rec))
+            self.assertIsNone(h.owner_live({k: v for k, v in rec['owner'].items() if k != 'machine'}))
+        with self.assertRaisesRegex(h.Die, 'previous Codex owner'):
+            h.bind_codex_owner(rec)
+        with patch.object(h, 'SESSION', 'rival'):
+            with self.assertRaisesRegex(h.Die, 'shepherded'):
+                h.check_claim(self.key, rec)
+            with self.assertRaisesRegex(h.Die, 'shepherded'):
+                h.check_claim('other/repo#2', rec)
+        self.assertEqual(h.owned_keys(st, 'blocked'), [])
+
+    def test_mixed_legacy_and_expired_claims(self):
+        st = h.load()
+        rec = st['prs'][self.key]
+        legacy = dict(rec, branch='old')
+        del legacy['owner']
+        st['prs']['owner/repo#2'] = legacy
+        rec['owner']['start'] = '0'
+        h.save(st)
+        self.assertEqual(h.owned_keys(st, 'blocked'), ['owner/repo#2'])
+        with patch.object(h, 'SESSION', 'rival'):
+            self.assertFalse(h.other_shepherds(self.key))
+            self.assertTrue(h.other_shepherds('owner/repo#2'))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            h.status_all(Namespace(json=True, cached=True, stale=True, done=False))
+        self.assertEqual({r['key']: r['live'] for r in json.loads(output.getvalue())['prs']},
+                         {self.key: False, 'owner/repo#2': True})
+        with patch.object(h, 'codex_client', return_value=None), self.assertRaisesRegex(h.Die, 'verified Codex client'):
+            h.bind_codex_owner(rec)
+        self.assertIn('owner', rec)
+        rival = dict(st, prs={self.key: dict(rec, owner=dict(rec['owner'], start=h.proc_stat(self.owner.pid)[19]))})
+        (self.root / 'codex-rival.json').write_text(json.dumps(rival))
+        with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), self.assertRaises(h.Die):
+            h.cmd_set(Namespace(key=self.key, state='active', question=None, note=None))
+        self.assertEqual(h.load()['prs'][self.key], rec)
+
+    def test_expired_legacy_claim_with_live_sibling(self):
+        st = h.load()
+        rec = st['prs'][self.key]
+        rec.update(repo='owner/repo', number=1)
+        old = 'owner/repo#2'
+        legacy = dict(rec, state='active', number=2, branch='old', push_head='a' * 40)
+        del legacy['owner']
+        st['prs'][old] = legacy
+        h.save(st)
+        Path(h.writer_path(self.sid, self.root)).unlink()
+        with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                patch.object(h, 'gh_json', return_value={'state': 'OPEN'}) as lookup, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            h.cmd_sweep(None)
+        lookup.assert_called_once_with('pr', 'view', '1', '-R', 'owner/repo', '--json', 'state')
+        self.assertEqual(json.loads(out.getvalue())['active'], [])
+        with patch.object(h, 'resolve') as resolve, self.assertRaisesRegex(h.Die, 'expired'):
+            h.snapshot(Namespace(key=old))
+        resolve.assert_not_called()
+        self.assertNotIn('push_head', h.load()['prs'][old])
+
+    def test_reopening_legacy_thread_after_takeover(self):
+        old = 'codex-old'
+        writer = Path(h.writer_path(old, self.root))
+        legacy = dict(state='active', branch='fix', dir=str(self.root), url='url')
+        sibling = 'owner/repo#3'
+        prs = {self.key.upper(): dict(legacy, branch='old'), 'owner/repo#2': legacy,
+               sibling: dict(legacy, branch='other')}
+        file = self.root / (old + '.json')
+        h.write_state(file, dict(session=old, host='codex', config_dir=str(self.root),
+                                 verified_writer=[str(writer), h.machine_id()], prs=prs))
+        original = file.read_bytes()
+        st = h.load()
+        st['prs'][self.key]['state'] = 'stopped'
+        h.save(st)
+        with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                contextlib.redirect_stdout(io.StringIO()):
+            h.cmd_set(Namespace(key=self.key, state='active', question=None, note=None))
+        binary = self.root / 'bin' / 'codex'
+        with self.client(['flock', '-F', writer, binary, '-c', self.wait_script]) as resumed:
+            h.check_claim(self.key, h.load()['prs'][self.key])
+            self.assertEqual(file.read_bytes(), original)
+            with patch.multiple(h, SESSION=old, STATE_FILE=str(file)):
+                self.assertEqual(h.owned_keys(h.load(), 'active'), [sibling])
+                with patch.object(h, 'resolve') as resolve, self.assertRaisesRegex(h.Die, 'expired|shepherded'):
+                    h.snapshot(Namespace(key=self.key))
+                resolve.assert_not_called()
+            with contextlib.redirect_stdout(io.StringIO()):
+                h.cmd_remove(Namespace(key=self.key))
+            with patch.multiple(h, SESSION=old, STATE_FILE=str(file), CODEX_ID='old'), \
+                    h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(h.owned_keys(h.load(), 'active'), [sibling])
+                h.cmd_set(Namespace(key=self.key, state='active', question=None, note=None))
+                self.assertEqual(h.load()['prs'][self.key.upper()]['owner']['pid'], resumed.pid)
+
+    def test_legacy_resume_requires_live_writer(self):
+        st = h.load()
+        rec = st['prs'][self.key]
+        del rec['owner']
+        rec['question'] = 'Continue?'
+        h.save(st)
+        self.stop_owner()
+        Path(h.writer_path(self.sid, self.root)).unlink()
+        for live in (False, None):
+            if live is None:
+                del st['verified_writer']
+                h.write_state(self.statefile, st)
+            self.assertIs(h.claim_live(self.sid, st, rec), live)
+            info = dict(key=self.key, local=dict(dir=rec['dir'], branch=rec['branch']), errors=[])
+            with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                    patch.object(h, 'resolve', return_value=(info, {})), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(h.Die, 'expired|verif'):
+                    h.cmd_set(Namespace(key=self.key, state='active', question=None, note=None))
+                with self.assertRaises(SystemExit) as refusal:
+                    h.cmd_add(Namespace(spec=self.key))
+                self.assertEqual(refusal.exception.code, 2)
+            self.assertEqual(h.load(), st)
+
+    def test_legacy_rollout(self):
+        st = h.load()
+        del st['prs'][self.key]['owner']
+        Path(h.writer_path(self.sid, self.root)).parent.rename(self.root / 'old-locks')
+        Path(h.writer_path(self.sid, self.root)).parent.mkdir()  # created by a newer thread
+        rollout = self.root / 'sessions/2026/01/01/rollout-1-test.jsonl'
+        rollout.parent.mkdir(parents=True)
+        rollout.touch()
+        self.assertTrue(h.claim_live(self.sid, st, st['prs'][self.key]))
+        os.utime(rollout, (0, 0))
+        self.assertIsNone(h.claim_live(self.sid, st, st['prs'][self.key]))
+
+    def test_legacy_writer_visibility(self):
+        st = h.load()
+        with patch.object(h.fcntl, 'flock', side_effect=AssertionError('status took a lock')):
+            self.assertIs(h.legacy_session_live(self.sid, st), True)
+            stat = os.stat(h.writer_path(self.sid, self.root))
+            self.assertIs(h.legacy_session_live(self.sid, st, {(stat.st_dev + 1, stat.st_ino): self.owner.pid}), True)
+            self.assertIsNone(h.legacy_session_live(self.sid, st, {(stat.st_dev + 1, stat.st_ino): os.getpid()}))
+            self.assertEqual(h.writer_pid(h.writer_path(self.sid, self.root),
+                                          {(stat.st_dev + 1, stat.st_ino): self.owner.pid}), self.owner.pid)
+            with open(h.writer_path(self.sid, self.root)):
+                self.assertIsNone(h.writer_pid(h.writer_path(self.sid, self.root),
+                                               {(stat.st_dev + 1, stat.st_ino): os.getpid()}))
+            self.assertIsNone(h.legacy_session_live(self.sid, st, {}))
+            del st['prs'][self.key]['owner']
+            h.save(st)
+            for inode, expected in ((0xEFFFFFFC, False), (1, None)):
+                real_stat = os.stat
+                def stat(path):
+                    return Namespace(st_ino=inode) if path == '/proc/self/ns/pid' else real_stat(path)
+                with patch.object(os, 'stat', side_effect=stat):
+                    self.assertIs(h.legacy_session_live(self.sid, st, {}), expected)
+
+    def test_claude_claim_across_timezones(self):
+        key = 'owner/repo#2'
+        st = dict(prs={key: dict(state='active', dir=str(self.root), branch='claude')})
+        with patch.object(h, 'HOST', 'claude'), patch.object(h, 'STATE_FILE', self.root / 'claude.json'), \
+                patch.dict(os.environ, CLAUDE_PID=str(os.getpid()), TZ='UTC-10'):
+            h.save(st)
+            legacy = dict(st, pid_start=h.pid_start(os.getpid(), utc=False))
+            del legacy['pid_start_utc']
+            self.assertIs(h.legacy_session_live('claude', legacy), True)
+        with patch.dict(os.environ, TZ='UTC0'):
+            self.assertIs(h.legacy_session_live('claude', st), True)
+            self.assertTrue(h.other_shepherds(key))
+            self.assertIsNone(h.legacy_session_live('claude', legacy))
+
+    def test_claude_claim_namespace(self):
+        rec = dict(state='active', dir=str(self.root), branch='claude')
+        st = dict(prs={'owner/repo#2': rec})
+        with patch.object(h, 'HOST', 'claude'), patch.object(h, 'STATE_FILE', self.root / 'claude.json'), \
+                patch.dict(os.environ, CLAUDE_PID=str(os.getpid())):
+            h.save(st)
+        self.assertTrue(h.legacy_session_live('claude', st))
+        with patch.object(h, 'pid_namespace', return_value='different'):
+            self.assertTrue(h.other_shepherds('owner/repo#3', (str(self.root), 'claude')))
+        st['pid_start'] = 'previous process'
+        self.assertIs(h.legacy_session_live('claude', st), False)
+        # another user's process may have reused the PID
+        with patch.object(h.os, 'kill', side_effect=PermissionError):
+            self.assertIs(h.legacy_session_live('claude', st), False)
+            with patch.object(h, 'pid_start', return_value=None):
+                self.assertIsNone(h.legacy_session_live('claude', st))
+        with patch.object(h, 'boot_id', return_value='another boot'):
+            self.assertIs(h.legacy_session_live('claude', st), False)
+            self.assertIs(h.legacy_session_live('claude', dict(st, pid=None)), False)
+            with patch.object(h, 'machine_id', return_value='another machine'):
+                self.assertIsNone(h.legacy_session_live('claude', st))
+            del st['machine']
+            self.assertIsNone(h.legacy_session_live('claude', st))
+        del st['pid_boot']
+        self.assertIsNone(h.legacy_session_live('claude', st))
+        del st['pid_namespace']
+        self.assertIsNone(h.legacy_session_live('claude', st))
+
+    def test_codex_status_without_config_dir(self):
+        st = h.load()
+        del st['config_dir'], st['prs'][self.key]['owner']
+        h.write_state(self.statefile, st)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            h.status_all(Namespace(json=True, cached=True, stale=True, done=True))
+        row, = json.loads(output.getvalue())['prs']
+        self.assertIsNone(row['live'])
+        self.assertIsNone(row['where']['resume'])
+
+    def test_malformed_session_with_owner(self):
+        broken = self.root / 'broken.json'
+        for prs in ({}, {'prs': None}):
+            broken.write_text(json.dumps(dict(owner={}, **prs)))
+            self.assertEqual([sid for sid, _ in h.all_sessions()], [self.sid])
+        # a malformed record must not release the session's valid claims
+        valid = 'owner/repo#2'
+        broken.write_text(json.dumps(dict(prs={self.key: [], valid: h.load()['prs'][self.key]})))
+        self.assertEqual(list(dict(h.all_sessions())['broken']['prs']), [valid])
+        self.assertTrue(h.other_shepherds(valid))
+        with broken.open() as f, self.assertRaisesRegex(ValueError, 'PR record'):
+            h.read_state(f)
+
+    def test_status_ignores_malformed_cron(self):
+        st = h.load()
+        st['cron'] = ['broken']
+        h.write_state(self.statefile, st)
+        other = 'owner/repo#2'
+        (self.root / 'other.json').write_text(json.dumps(dict(prs={other: st['prs'][self.key]})))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            h.status_all(Namespace(json=True, cached=True, stale=False, done=False))
+        rows = json.loads(output.getvalue())['prs']
+        self.assertEqual([p['key'] for p in rows], [self.key, other])
+        self.assertIs(rows[0]['loop'], False)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            h.cmd_status(Namespace(json=False, all=False, cached=True))
+        self.assertIn(self.key, output.getvalue())
+        self.assertEqual(h.load(), st)
+
+    def test_status_skips_incomplete_records(self):
+        valid = 'owner/repo#4'
+        (self.root / 'broken.json').write_text(json.dumps(dict(prs={
+            'owner/repo#2': {'state': 'active'}, 'owner/repo#3': {'url': 'url'},
+            valid: h.load()['prs'][self.key]})))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            h.status_all(Namespace(json=True, cached=True, stale=True, done=True))
+        data = json.loads(output.getvalue())
+        self.assertEqual([p['key'] for p in data['prs']], [self.key, valid])
+        self.assertEqual(sum('incomplete record' in note for note in data['notes']), 2)
+        # it still reserves the PR
+        self.assertTrue(h.other_shepherds('owner/repo#2'))
+
+    def test_snapshot_checks_claim_before_lookup(self):
+        st = h.load()
+        rec = st['prs'][self.key]
+        rec.update(state='active', push_head='a' * 40, push_target={})
+        h.save(st)
+        rival = dict(st, prs={'owner/repo#2': dict(rec, state='blocked')})
+        h.write_state(self.root / 'rival.json', rival)
+        with patch.object(h, 'resolve') as resolve, self.assertRaisesRegex(h.Die, 'shepherded'):
+            h.snapshot(Namespace(key=self.key))
+        resolve.assert_not_called()
+        for field in h.APPROVAL:
+            self.assertNotIn(field, h.load()['prs'][self.key])
+
+    def test_snapshot_does_not_revive_expired_claim(self):
+        # the setUp session took over this Claude session's expired claim
+        file = self.root / 'claude.json'
+        rec = dict(state='active', dir=str(self.root), branch='fix', url='url', push_head='a' * 40)
+        with patch.multiple(h, HOST='claude', SESSION='claude', STATE_FILE=str(file)), \
+                patch.dict(os.environ, CLAUDE_PID=str(os.getpid())), patch.object(h, 'resolve') as resolve:
+            h.save(dict(session='claude', cron=None, prs={self.key: rec}))
+            st = h.load()
+            st['pid_start'] = 'previous process'
+            h.write_state(file, st)
+            with self.assertRaisesRegex(h.Die, 'shepherded'):
+                h.snapshot(Namespace(key=self.key))
+            resolve.assert_not_called()
+            after = h.load()
+            self.assertEqual(after['pid_start'], 'previous process')
+            self.assertIs(h.legacy_session_live('claude', after), False)
+            self.assertNotIn('push_head', after['prs'][self.key])
+
+    def test_superseded_sibling_keeps_expired_identity(self):
+        # the setUp session took over two of this Claude session's three expired claims
+        sibling, third = 'owner/repo#2', 'owner/repo#3'
+        st = h.load()
+        st['prs'][third] = dict(st['prs'][self.key], branch='third')
+        h.save(st)
+        rival = self.statefile.read_bytes()
+        rec = dict(state='active', dir=str(self.root), branch='fix', url='url')
+        prs = {self.key: rec, third: dict(rec, branch='third'),
+               sibling: dict(rec, branch='other', push_head='a' * 40)}
+        file = self.root / 'claude.json'
+
+        def stop(key):
+            with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                h.cmd_set(Namespace(key=key, state='stopped', question=None, note=None))
+            return h.load()
+
+        with patch.multiple(h, HOST='claude', SESSION='claude', STATE_FILE=str(file)), \
+                patch.dict(os.environ, CLAUDE_PID=str(os.getpid())), \
+                patch.object(h, 'resolve', side_effect=h.Die('looked up')) as resolve:
+            h.save(dict(session='claude', cron=None, prs=prs))
+            st = h.load()
+            st['pid_start'] = 'previous process'
+            h.write_state(file, st)
+            with self.assertRaisesRegex(h.Die, self.key + ' is now being shepherded'):
+                h.snapshot(Namespace(key=sibling))
+            resolve.assert_not_called()
+            st = h.load()
+            self.assertEqual(st['pid_start'], 'previous process')
+            self.assertNotIn('push_head', st['prs'][sibling])
+            # a cron job that already exists is still recorded
+            with h.lock() as claim_lock, patch.object(h, 'lock', return_value=claim_lock), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                h.cmd_cron(Namespace(id='job'))
+            st = h.load()
+            self.assertEqual(st['cron']['id'], 'job')
+            self.assertEqual(st['pid_start'], 'previous process')
+            # each superseded claim can be stopped while the other remains
+            st = stop(self.key)
+            self.assertEqual(st['prs'][self.key]['state'], 'stopped')
+            self.assertEqual(st['pid_start'], 'previous process')
+            st = stop(third)
+            self.assertEqual(st['prs'][third]['state'], 'stopped')
+            self.assertIs(h.legacy_session_live('claude', st), True)
+            with self.assertRaisesRegex(h.Die, 'looked up'):
+                h.snapshot(Namespace(key=sibling))
+        self.assertEqual(self.statefile.read_bytes(), rival)
+
+    def test_release_orphan(self):
+        args = Namespace(session='claude-old', key=self.key, confirm=None)
+        file = self.root / (args.session + '.json')
+        other = 'owner/repo#2'
+        rec = dict(state='active', dir=str(self.root), branch='fix')
+        st = dict(session=args.session, config_dir=str(self.root), prs={self.key: rec, other: dict(rec, branch='old')})
+        file.write_text(json.dumps(st))
+        trans = self.root / 'projects' / 'project' / (args.session + '.jsonl')
+        trans.parent.mkdir(parents=True)
+        trans.touch()
+        with self.assertRaisesRegex(h.Die, 'unverifiable'):
+            h.cmd_release(args)
+        trans.unlink()
+        with contextlib.redirect_stdout(io.StringIO()) as preview:
+            h.cmd_release(args)
+        args.confirm = json.loads(preview.getvalue())['confirm']
+        self.assertEqual(json.loads(file.read_text()), st)
+        with contextlib.redirect_stdout(io.StringIO()):
+            h.cmd_release(args)
+        self.assertNotIn(self.key, json.loads(file.read_text())['prs'])
+        st.update(pid=os.getpid(), pid_start=h.pid_start(os.getpid()))
+        file.write_text(json.dumps(st))
+        with self.assertRaisesRegex(h.Die, 'matches'):
+            h.cmd_release(args)
+        st['pid_namespace'] = 'previous boot'
+        file.write_text(json.dumps(st))
+        with self.assertRaisesRegex(h.Die, 'claim changed'):
+            h.cmd_release(args)
+        with contextlib.redirect_stdout(io.StringIO()) as preview:
+            args.confirm = None
+            h.cmd_release(args)
+            args.confirm = json.loads(preview.getvalue())['confirm']
+            h.cmd_release(args)
+        released = json.loads(file.read_text())
+        self.assertEqual(released['prs'], {other: st['prs'][other]})
+        self.assertEqual(released['released_claims'][0]['key'], self.key)
+        self.assertEqual(released['pid_start'], st['pid_start'])
+
+    def test_release_legacy_reused_pid(self):
+        args = Namespace(session='claude-old', key=self.key, confirm=None)
+        file = self.root / (args.session + '.json')
+        st = dict(session=args.session, config_dir=str(self.root), pid=os.getpid(),
+                  pid_start='Wed Jan  1 20:00:00 2025', prs={self.key: dict(state='active')})
+        file.write_text(json.dumps(st))
+        for start in ('Thu Jan  2 22:00:00 2025', 'unreadable'):
+            with patch.object(h, 'pid_start', return_value=start), self.assertRaisesRegex(h.Die, 'matches'):
+                h.cmd_release(args)
+        with patch.object(h, 'pid_start', return_value='Sun Jun  1 12:00:00 2025'), \
+                contextlib.redirect_stdout(io.StringIO()) as preview:
+            h.cmd_release(args)
+            args.confirm = json.loads(preview.getvalue())['confirm']
+            h.cmd_release(args)
+        self.assertNotIn(self.key, json.loads(file.read_text())['prs'])
+
+    def test_darwin_pid_scope(self):
+        with patch.object(sys, 'platform', 'darwin'), patch.object(h, 'run', return_value='boot-id'):
+            scope = h.pid_namespace()
+            self.assertTrue(scope)
+            st = dict(pid=os.getpid(), pid_namespace=scope, pid_start='boot-id')
+            self.assertIs(h.legacy_session_live('claude', st), True)
+            with patch.object(h.os, 'kill', side_effect=ProcessLookupError):
+                self.assertIs(h.legacy_session_live('claude', st), False)
+                st['pid_namespace'] = 'another boot'
+                self.assertIsNone(h.legacy_session_live('claude', st))
+
+    def test_release_legacy_codex_from_claude(self):
+        st = h.load()
+        rec = st['prs'][self.key]
+        sibling = 'owner/repo#2'
+        st['prs'][sibling] = dict(rec, branch='other')
+        del rec['owner']
+        h.save(st)
+        original = self.statefile.read_bytes()
+        args = Namespace(session=self.sid, key=self.key, confirm=None)
+        writer = Path(h.writer_path(self.sid, self.root))
+        self.stop_owner()
+        with patch.multiple(h, HOST='claude', SESSION='reviewer'), patch.object(h, 'writer_locks', return_value=None):
+            with contextlib.redirect_stdout(io.StringIO()) as preview:
+                h.cmd_release(args)
+            args.confirm = json.loads(preview.getvalue())['confirm']
+            with writer.open() as holder:
+                h.fcntl.flock(holder, h.fcntl.LOCK_EX | h.fcntl.LOCK_NB)
+                with self.assertRaisesRegex(h.Die, 'writer lock is held'):
+                    h.cmd_release(args)
+            rollout = self.root / 'sessions/2026/01/01/rollout-1-test.jsonl'
+            rollout.parent.mkdir(parents=True)
+            rollout.touch()
+            with self.assertRaisesRegex(h.Die, 'transcript'):
+                h.cmd_release(args)
+            os.utime(rollout, (0, 0))
+            self.assertEqual(self.statefile.read_bytes(), original)
+            with self.assertRaisesRegex(h.Die, 'process owner'):
+                h.cmd_release(Namespace(session=self.sid, key=sibling, confirm=args.confirm))
+            save = h.write_state
+            def write(path, state):
+                with writer.open() as contender, self.assertRaises(BlockingIOError):
+                    h.fcntl.flock(contender, h.fcntl.LOCK_EX | h.fcntl.LOCK_NB)
+                save(path, state)
+            with patch.object(h, 'write_state', side_effect=write), contextlib.redirect_stdout(io.StringIO()):
+                h.cmd_release(args)
+        released = h.load()
+        self.assertEqual(released['prs'], {sibling: st['prs'][sibling]})
+        self.assertEqual(released['released_claims'][0]['key'], self.key)
+        self.assertEqual(released['host'], 'codex')
+
+    def test_release_codex_predating_writer_locks(self):
+        st = h.load()
+        del st['prs'][self.key]['owner']
+        h.write_state(self.statefile, st)
+        self.stop_owner()
+        locks = Path(h.writer_path(self.sid, self.root)).parent
+        locks.rename(self.root / 'old-locks')
+        args = Namespace(session=self.sid, key=self.key, confirm=None)
+        with patch.object(h, 'SESSION', 'codex-reviewer'), contextlib.redirect_stdout(io.StringIO()) as preview:
+            h.cmd_release(args)
+            args.confirm = json.loads(preview.getvalue())['confirm']
+            st['prs'][self.key]['state'] = 'active'
+            h.write_state(self.statefile, st)
+            with self.assertRaisesRegex(h.Die, 'claim changed'):
+                h.cmd_release(args)
+            args.confirm = None
+            with contextlib.redirect_stdout(io.StringIO()) as fresh:
+                h.cmd_release(args)
+            args.confirm = json.loads(fresh.getvalue())['confirm']
+            h.cmd_release(args)
+        self.assertNotIn(self.key, h.load()['prs'])
+        self.assertFalse(locks.exists())
+
+    def test_both_views_and_claims(self):
+        legacy = {'pid': os.getpid(), 'pid_start': h.pid_start(os.getpid()),
+                  'prs': {'owner/repo#2': {'state': 'active', 'branch': 'other', 'url': 'url'}}}
+        (self.root / 'test.json').write_text(json.dumps(legacy))
+        with patch.object(h, 'SESSION', 'test'):
+            self.assertTrue(h.other_shepherds(self.key))
+            self.assertTrue(h.other_shepherds('owner/repo#3', (str(self.root), 'fix')))
+            args = Namespace(json=True, stale=False, done=False, cached=True)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                h.status_all(args)
+            rows = json.loads(output.getvalue())['prs']
+            self.assertEqual([p['host'] for p in rows], ['claude', 'codex'])
+            self.assertIn('codex resume test', rows[1]['where']['resume'])
+            args.json = False
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                h.status_all(args)
+            for row in rows:
+                self.assertIn(row['key'], output.getvalue())
+            self.stop_owner()
+            self.assertFalse(h.other_shepherds(self.key))
+
+    def test_claude_snapshot_reports_changed_checkout(self):
+        rec = dict(state='active', dir=str(self.root / 'old'), remote='fork', branch='other', url='url')
+        local = dict(dir=str(self.root / 'old'), remote='fork', branch='other', relation='in-sync')
+        info = dict(repo='owner/repo', local=local, head='b' * 40, mergeable='MERGEABLE', errors=[])
+        key = 'owner/repo#2'
+        with patch.multiple(h, HOST='claude', SESSION='claude', STATE_FILE=str(self.root / 'claude.json')), \
+                patch.dict(os.environ, CLAUDE_PID=str(os.getpid())), \
+                patch.object(h, 'resolve', return_value=(info, {})), \
+                patch.object(h, 'goals', return_value=(dict(claude='pass', codex='pass'), None, None)):
+            h.save(dict(session='claude', cron=None, prs={key: rec}))
+            self.assertEqual(h.snapshot(Namespace(key=key))['pr']['errors'], [])
+            local['dir'] = str(self.root / 'new')
+            st = h.load()
+            rewrite = dict(rewritten='c' * 40, rewritten_from='b' * 40)
+            st['prs'][key].update(rewrite)
+            h.save(st)
+            self.assertIn('run add again', h.snapshot(Namespace(key=key))['pr']['errors'][0])
+            # an in-sync replacement says nothing about the claimed checkout's rewrite
+            after = h.load()['prs'][key]
+            self.assertEqual({k: after.get(k) for k in rewrite}, rewrite)
+
+    def test_fetch_base_skips_submodules(self):
+        base = 'c' * 40
+        with patch.object(h, 'matching_remotes', return_value=['upstream']), \
+                patch.object(h, 'git', side_effect=[None, '']) as git:
+            h.fetch_base(self.root, 'owner/repo', base)
+        self.assertEqual(git.call_args.args[1], 'fetch')
+        self.assertIn('--no-recurse-submodules', git.call_args.args)
+
+    def test_codex_reviews_need_the_full_head(self):
+        args = Namespace(key=self.key, kind='codex', result='pass', head='a' * 40, base='master',
+                         merge_base='b' * 40, note=None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            h.cmd_record(args)
+            args.head = 'c' * 12
+            with self.assertRaises(h.Die):
+                h.cmd_record(args)
+        self.assertEqual(h.load()['prs'][self.key]['reviews']['codex']['head'], 'a' * 40)
+        rec = h.load()['prs'][self.key]
+        rec['reviews']['codex']['head'] = 'a' * 10
+        info = dict(head='a' * 40, base='master', local=dict(dir=str(self.root)))
+        with patch.object(h, 'git', return_value='b' * 40):
+            for legacy in (False, True):
+                if legacy:
+                    del rec['owner']
+                goals, _, _ = h.goals(rec, info, dict(baseRefOid='b' * 40))
+                self.assertTrue(goals['codex'].startswith('stale'))
+            # the record's host decides, not the observer's
+            goals, _, _ = h.goals(rec, info, dict(baseRefOid='b' * 40), 'claude')
+            self.assertEqual(goals['codex'], 'pass')
+            with patch.object(h, 'HOST', 'claude'):
+                goals, _, _ = h.goals(rec, info, dict(baseRefOid='b' * 40), 'codex')
+            self.assertTrue(goals['codex'].startswith('stale'))
+
+    def test_snapshot_retries_changed_review(self):
+        st = h.load()
+        st['prs'][self.key]['reviews'] = {'codex': {'result': 'pass'}}
+        h.save(st)
+        def resolve(_):
+            st = h.load()
+            st['prs'][self.key]['reviews']['codex']['result'] = 'fail'
+            h.save(st)
+            return dict(local=None, mergeable='MERGEABLE', head='abc'), {}
+        def goals(rec, *_):
+            return {'all_pass': rec['reviews']['codex']['result'] == 'pass'}, None, None
+        with patch.object(h, 'resolve', side_effect=resolve) as lookup, patch.object(h, 'goals', goals), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            h.cmd_snapshot(Namespace(key=self.key))
+        self.assertEqual(lookup.call_count, 2)
+        self.assertFalse(json.loads(output.getvalue())['goals']['all_pass'])
+        self.assertFalse(h.load()['prs'][self.key]['last_goals']['all_pass'])
+
+    def test_codex_display_directory(self):
+        cwd = os.path.join(os.path.expanduser('~'), 'my project')
+        st = dict(h.load(), cwd=cwd, label=None)
+        self.assertEqual(h.session_label(self.sid, st), '~/my project')
+        where = h.session_where(self.sid, st, True)
+        self.assertEqual(where['cwd'], '~/my project')
+        self.assertIn(cwd, where['resume'])
+        class Python38Str(str):
+            removeprefix = None
+        self.assertEqual(h.session_where(Python38Str(self.sid), st, True), where)
+
+    def test_inherited_ids_need_an_explicit_host(self):
+        env = dict(os.environ, CLAUDE_CODE_SESSION_ID='outer', CODEX_THREAD_ID='inner', HOME=str(self.root))
+        env.pop('SHEPHERD_HOST', None)
+        run = subprocess.run([sys.executable, h.__file__, 'list'], env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('SHEPHERD_HOST', json.loads(run.stdout)['error'])
+        self.assertEqual(list(self.root.glob('.claude/shepherd/*.json')), [])
+
+    def test_removed_claim_supersedes_older_done(self):
+        st = h.load()
+        st['prs'][self.key].update(state='done', updated=100)
+        h.save(st)
+        def shown(as_json=True):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                h.status_all(Namespace(json=as_json, cached=True, stale=True, done=True))
+            return self.key in out.getvalue()
+        later = self.root / 'later.json'
+        # only work after the result counts, not when the claim was removed
+        for worked, expected in ((200, False), (50, True)):
+            other = dict(session='later', prs={})
+            h.remember_claim(other, self.key.upper(), dict(dir='dir', branch='fix', updated=worked))
+            later.write_text(json.dumps(other))
+            self.assertIs(shown(), expected)
+            self.assertTrue(shown(as_json=False))
+        for claims in (None, 1, [None], [{}], [{'key': self.key}]):
+            later.write_text(json.dumps(dict(prs={}, released_claims=claims)))
+            self.assertTrue(shown())
+
+    def test_removed_claim_supersedes_unverified_claim(self):
+        st = h.load()
+        other = dict(session='later', prs={})
+        h.remember_claim(other, self.key.upper(), dict(updated=200))
+        (self.root / 'later.json').write_text(json.dumps(other))
+        args = Namespace(json=True, cached=True, stale=True, done=True)
+        for state in ('active', 'blocked'):
+            for updated, live, shown in ((100, None, False), (100, True, True), (300, None, True)):
+                st['prs'][self.key].update(state=state, updated=updated)
+                h.save(st)
+                with patch.object(h, 'claim_live', return_value=live), contextlib.redirect_stdout(io.StringIO()) as out:
+                    h.status_all(args)
+                data = json.loads(out.getvalue())
+                self.assertEqual(bool(data['prs']), shown)
+                self.assertEqual(any('session owner' in note for note in data['notes']), shown and live is None)
+
+    def test_unverified_status(self):
+        st = h.load()
+        st['cron'] = {'id': 'recorded'}
+        for state in h.STATES:
+            st['prs'][self.key]['state'] = state
+            h.save(st)
+            args = Namespace(json=True, cached=True, stale=True, done=True)
+            with patch.object(h, 'claim_live', return_value=None), contextlib.redirect_stdout(io.StringIO()) as output:
+                h.status_all(args)
+                data = json.loads(output.getvalue())
+                self.assertIsNone(data['prs'][0]['loop'])
+                self.assertEqual(any('session owner' in note for note in data['notes']), state in ('active', 'blocked'))
+                args.json = False
+                h.status_all(args)
+                self.assertNotIn('no loop', output.getvalue())
+
+    def test_base_target(self):
+        pr = dict(headRefOid='a' * 40, baseRefName='main')
+        base = dict(pr, baseRefOid='b' * 40, baseRef={'target': {'oid': 'c' * 40}}, timelineItems={'nodes': []})
+        errors = []
+        rc = 0
+        def graphql(argv, **kw):
+            self.assertIn('baseRef { target { oid } }', ' '.join(argv))
+            data = dict(data={'repository': {'pullRequest': base}})
+            return subprocess.CompletedProcess(argv, rc, json.dumps(dict(data, errors=errors)))
+        with patch.object(h, 'gh_json', return_value=pr), patch.object(h.subprocess, 'run', side_effect=graphql):
+            self.assertEqual(h.pr_view('owner/repo', 1)['baseRefOid'], 'c' * 40)
+            base['baseRef'] = None
+            self.assertIsNone(h.pr_view('owner/repo', 1)['baseRefOid'])
+            for rc, errors in ((1, []), (0, [{'message': 'lookup failed'}])):
+                with self.assertRaisesRegex(h.Die, 'retry'):
+                    h.pr_view('owner/repo', 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
