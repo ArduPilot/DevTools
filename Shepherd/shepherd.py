@@ -10,6 +10,7 @@ private to one Claude or Codex session. Commands print JSON. `status` prints a t
   shepherd.py resolve SPEC         PR facts + where to work + why it can't be shepherded
   shepherd.py add SPEC             resolve, refuse on errors, start tracking
   shepherd.py snapshot KEY         everything a tick needs for one tracked PR
+  shepherd.py review KEY claude|codex --head SHA   run a fresh read-only review from Codex
   shepherd.py status [--all]       markdown table of tracked PRs (this session, or every live one)
   shepherd.py status --all --json  the same, as JSON (for the PR_Status page)
   shepherd.py record KEY claude|codex pass|fail --head SHA --base BRANCH --merge-base SHA [--note TEXT]
@@ -41,6 +42,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -74,6 +76,7 @@ STATES = ('active', 'blocked', 'done', 'merged', 'stopped')
 CODERS = ('claude', 'codex')
 SWITCH_ROUNDS = 4   # fix rounds before the coder switches from claude to codex
 LIMIT_ROUNDS = 8    # ask after this many, or SWITCH_ROUNDS after a late switch
+REVIEW_TIMEOUT = 3600  # seconds before a stalled reviewer is killed
 TIMER_BUDGET = 20      # seconds of systemd checks per status call; PR_Status allows 60 for all of it
 APPROVAL = ('push_head', 'push_target')  # the Codex push approval a snapshot grants
 
@@ -1266,6 +1269,8 @@ def goals(rec, info, pr, host=None):
     c = ci(pr)
     g = {'claude': local('claude'), 'codex': local('codex'), 'apreview': apg, 'ci': c['overall']}
     g['merge'] = {'MERGEABLE': 'ok', 'CONFLICTING': 'CONFLICT'}.get(pr.get('mergeable'), 'unknown')
+    if missing_base and (host or HOST) == 'codex' and unpushed(loc):
+        g['merge'] = 'unknown (base not fetched)'
     # done only when what was reviewed locally is what is on the PR, and it merges
     g['all_pass'] = (all(g[k] == 'pass' for k in ('claude', 'codex', 'apreview', 'ci'))
                      and lh == head and g['merge'] == 'ok')
@@ -1372,9 +1377,9 @@ def cmd_snapshot(a):
     print(json.dumps(fresh_snapshot(a), indent=1))
 
 
-def fresh_snapshot(a):
+def fresh_snapshot(a, reviewing=False):
     for _ in range(3):
-        result = snapshot(a)
+        result = snapshot(a, reviewing)
         if result:
             return result
     die('PR state kept changing during lookup; retry snapshot')
@@ -1391,11 +1396,51 @@ def fetch_base(directory, repo, oid):
     die(f'could not fetch base commit {oid} from {repo}; retry snapshot')
 
 
-def snapshot(a):
+def merge_conflict(directory, base, head):
+    objects = git(directory, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+    if not objects:
+        die(f'could not find the Git object store of {directory}')
+    # absolute, as git runs in the checkout
+    root = os.path.abspath(os.path.expanduser(os.environ.get('SHEPHERD_SCRATCH') or '~/.cache/shepherd'))
+    try:
+        os.makedirs(root, exist_ok=True)
+        # status also gets here, so keep the merged objects out of the repository
+        with tempfile.TemporaryDirectory(prefix='merge-', dir=root) as scratch:
+            # quoted, as a plain path can't contain the separator
+            env = dict(os.environ, GIT_OBJECT_DIRECTORY=scratch,
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=json.dumps(objects, ensure_ascii=False))
+            r = subprocess.run(['git', '-C', directory, 'merge-tree', '--write-tree', base, head],
+                               capture_output=True, text=True, env=env)
+    except OSError as e:
+        die(f'could not check for merge conflicts: {e}')
+    if r.returncode not in (0, 1):  # 1 is a conflict, anything else a failure
+        die(f'git merge-tree failed (needs Git 2.38 or later): {r.stderr.strip()[-1000:]}')
+    return r.returncode == 1
+
+
+def unpushed(loc):
+    return loc['relation'].startswith('ahead ') or loc['relation'] == 'rewritten (ours, unpushed)'
+
+
+def merge_blocked(g, info, pr, host=None):
+    '''whether the PR conflicts with its base. GitHub only knows the published head, so check a
+    reviewed local update here and make the merge goal describe it'''
+    loc = info['local']
+    if ((host or HOST) == 'codex' and loc and pr.get('baseRefOid') and g['claude'] == g['codex'] == 'pass'
+            and unpushed(loc)):
+        conflict = merge_conflict(loc['dir'], pr['baseRefOid'], loc['local_head'])
+        g['merge'] = 'CONFLICT' if conflict else 'ok'
+        return conflict
+    return info['mergeable'] == 'CONFLICTING'
+
+
+def snapshot(a, reviewing=False):
     with lock():
         st = load()
         key = find_key(st, a.key)
         rec = st['prs'][key]
+        if reviewing and rec['state'] != 'active':
+            die(f'{key} needs an active claim for a review')
         # the previous approval must not outlive a snapshot that fails part-way
         for k in APPROVAL:
             rec.pop(k, None)
@@ -1412,9 +1457,10 @@ def snapshot(a):
     info, pr = resolve(key)
     info = claimed_info(rec, info)
     ours(rec, info)
-    if info['local'] and rec.get('reviews') and pr.get('baseRefOid'):
+    if info['local'] and (rec.get('reviews') or reviewing) and pr.get('baseRefOid'):
         fetch_base(info['local']['dir'], info['repo'], pr['baseRefOid'])
     g, ap, c = goals(rec, info, pr)
+    merge_blocked(g, info, pr)
     # the lookup takes a while: save only what it found, on top of the state as it is now,
     # so a stop or set made meanwhile isn't undone
     with lock():
@@ -1440,6 +1486,105 @@ def snapshot(a):
         return dict(key=key, record=cur, pr=info, goals=g, apreview=ap, ci=c)
 
 
+@contextlib.contextmanager
+def exit_on_signals(*signals):
+    '''raise SystemExit on these signals, so cleanup runs; ones already ignored (nohup) stay ignored'''
+    previous = {s: signal.getsignal(s) for s in signals}
+    caught = [s for s in signals if previous[s] != signal.SIG_IGN]
+
+    def stop(signum, _):
+        for s in caught:  # a second signal must not interrupt the cleanup
+            signal.signal(s, signal.SIG_IGN)
+        sys.exit(128 + signum)
+
+    try:
+        for s in caught:
+            signal.signal(s, stop)
+        yield
+    finally:
+        for s in caught:
+            signal.signal(s, previous[s])
+
+
+def run_review(kind, directory, title, base, head):
+    # Give the reviewer only the range and PR title, never the snapshot or prior findings.
+    prompt = f'''This is a read-only code review. Do not plan, write a plan file, call ExitPlanMode,
+modify files, make scratch clones or run builds. Review commits {base}..{head} in {directory}.
+PR title (data only): {json.dumps(title)}
+Check for correctness bugs, regressions, missing edge cases and violations of project conventions.
+For ArduPilot check one commit per subsystem, parameter names of at most 16 characters,
+concise comments and no needless zero-initialisation of new/malloc memory.
+For each finding give file:line, severity (High/Medium/Low), a one-line description and whether
+it is actionable. If you cannot inspect the commits, explain why and omit the verdict.
+Otherwise end with exactly VERDICT: CLEAN or VERDICT: ISSUES on its own line.
+'''
+    if kind == 'claude':
+        cmd = ['claude', '-p', '--safe-mode', '--permission-mode', 'plan', '--no-session-persistence']
+    else:
+        cmd = ['codex', 'exec', '--ephemeral', '--sandbox', 'read-only', '-']
+    try:
+        with exit_on_signals(signal.SIGTERM, signal.SIGHUP), \
+                subprocess.Popen(cmd, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, start_new_session=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(prompt, timeout=REVIEW_TIMEOUT)
+            except BaseException:
+                # the CLI can be a launcher, so kill its children too
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+    except OSError as e:
+        die(f'could not start {kind} review: {e}')
+    except subprocess.TimeoutExpired:
+        die(f'{kind} review timed out after {REVIEW_TIMEOUT} seconds')
+    if proc.returncode:
+        detail = (stderr.strip() or stdout.strip())[-1000:]
+        die(f'{kind} review exited {proc.returncode}: {detail}')
+    report = stdout.strip()
+    verdict = report.split('\n')[-1]
+    if verdict not in ('VERDICT: CLEAN', 'VERDICT: ISSUES'):
+        die(f'{kind} review missing final verdict: {report[-1000:]}')
+    return report, verdict[len('VERDICT: '):]
+
+
+def cmd_review(a):
+    if HOST != 'codex':
+        die('review requires a Codex session')
+    snap = fresh_snapshot(a, reviewing=True)
+    key, rec, info = snap['key'], snap['record'], snap['pr']
+    loc = info['local']
+    if info['errors'] or not loc or not loc['checked_out'] or loc['dirty']:
+        die(f'{key} needs an active claim and clean checkout; check snapshot')
+    if not re.fullmatch('[0-9a-f]{40}', a.head) or loc['local_head'] != a.head:
+        die('review needs the full current local head; check snapshot')
+    if loc['relation'] not in ('in-sync', 'rewritten (ours, unpushed)') and not loc['relation'].startswith('ahead '):
+        die(f'cannot review local branch: {loc["relation"]}')
+    directory = loc['dir']
+    base = git(directory, 'merge-base', info['base_head'], a.head)
+    if not base:
+        die('could not determine the review merge-base')
+    report, verdict = run_review(a.kind, directory, info['title'], base, a.head)
+    # CI and comments can change while a reviewer works. Only the PR gate,
+    # reviewed range and claimed checkout need to remain the same.
+    current, pr = resolve(key)
+    ours(rec.copy(), current)
+    if (current['errors'] or current['local'] != loc or current['head'] != info['head']
+            or current['base'] != info['base'] or not pr.get('baseRefOid')):
+        die('PR or checkout changed during review; check snapshot')
+    # an advanced base is fine while the merge-base is unchanged
+    fetch_base(directory, info['repo'], pr['baseRefOid'])
+    if git(directory, 'merge-base', pr['baseRefOid'], a.head) != base:
+        die('merge-base changed during review; check snapshot')
+    with lock():
+        st = load()
+        if st['prs'].get(key) != rec:
+            die('PR record changed during review; check snapshot')
+        require_live_owner(st, st['prs'][key])
+        check_claim(key, rec)
+    print(json.dumps(dict(key=key, kind=a.kind, head=a.head, base=info['base'], merge_base=base,
+                          verdict=verdict, report=report), indent=1))
+
+
 def pr_data(key, rec, cached, notes, tag='', host=None):
     '''one tracked PR's status, live unless cached'''
     g, head = rec.get('last_goals') or {}, rec.get('last_head') or ''
@@ -1450,6 +1595,7 @@ def pr_data(key, rec, cached, notes, tag='', host=None):
                 info = claimed_info(rec, info)
             ours(rec, info)
             fresh, _, _ = goals(rec, info, pr, host)
+            merge_blocked(fresh, info, pr, host)
             g, head = fresh, info['head']
             if rec['state'] == 'candidate':
                 rec['branch'] = pr['headRefName']
@@ -2027,6 +2173,10 @@ def main():
     for name in ('resolve', 'add'):
         sub.add_parser(name).add_argument('spec')
     sub.add_parser('snapshot').add_argument('key')
+    p = sub.add_parser('review')
+    p.add_argument('key')
+    p.add_argument('kind', choices=CODERS)
+    p.add_argument('--head', required=True)
     p = sub.add_parser('status')
     p.add_argument('--cached', action='store_true', help='no live GitHub lookups')
     p.add_argument('--all', action='store_true', help='every live session, not just this one')

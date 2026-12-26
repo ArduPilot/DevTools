@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -940,6 +941,94 @@ class HostTests(unittest.TestCase):
         self.assertEqual(git.call_args.args[1], 'fetch')
         self.assertIn('--no-recurse-submodules', git.call_args.args)
 
+    def test_status_unfetched_base(self):
+        head, base = 'a' * 40, 'b' * 40
+        review = dict(head=head, base='master', merge_base=base, result='pass')
+        rec = dict(h.load()['prs'][self.key], remote='fork', reviews=dict(claude=review, codex=review))
+        local = dict(dir=rec['dir'], remote='fork', branch='fix', dirty=False, relation='ahead 1', local_head=head)
+        info = dict(head='c' * 40, base='master', local=local, mergeable='MERGEABLE', errors=[])
+        pr = dict(baseRefOid='d' * 40, mergeable='MERGEABLE')
+        with patch.object(h, 'resolve', return_value=(info, pr)), patch.object(h, 'git', return_value=None) as git, \
+                patch.object(h, 'merge_conflict', return_value=True) as merge:
+            goals = h.pr_data(self.key, rec, False, [])['goals']
+            for kind in ('claude', 'codex', 'merge'):
+                self.assertIn('base not fetched', goals[kind])
+            merge.assert_not_called()
+            git.return_value = base
+            goals = h.pr_data(self.key, rec, False, [])['goals']
+            self.assertEqual((goals['claude'], goals['codex'], goals['merge']), ('pass', 'pass', 'CONFLICT'))
+            merge.assert_called_once_with(rec['dir'], pr['baseRefOid'], head)
+
+    def test_status_ignores_unclaimed_checkout(self):
+        head, base = 'a' * 40, 'b' * 40
+        review = dict(head=head, base='master', merge_base=base, result='pass')
+        rec = dict(h.load()['prs'][self.key], remote='fork', reviews=dict(claude=review, codex=review))
+        local = dict(dir=str(self.root), remote='fork', branch='fix', dirty=False, relation='ahead 1', local_head=head)
+        info = dict(head='c' * 40, base='master', local=local, mergeable='MERGEABLE', errors=[])
+        pr = dict(baseRefOid=base, mergeable='MERGEABLE')
+        with patch.object(h, 'resolve', return_value=(info, pr)), patch.object(h, 'git', return_value=base), \
+                patch.object(h, 'merge_conflict', return_value=True) as merge:
+            goals = h.pr_data(self.key, rec, False, [])['goals']
+            self.assertEqual((goals['claude'], goals['codex'], goals['merge']), ('pass', 'pass', 'CONFLICT'))
+            merge.reset_mock()
+            local['dir'] = str(self.root / 'other')
+            notes = []
+            goals = h.pr_data(self.key, rec, False, notes)['goals']
+            for kind in ('claude', 'codex'):
+                self.assertTrue(goals[kind].startswith('stale'))
+            self.assertEqual(goals['merge'], 'ok')
+            merge.assert_not_called()
+            self.assertEqual(len(notes), 1)
+            self.assertIn('run add again', notes[0])
+
+    def test_merge_check_leaves_repository_unchanged(self):
+        repo = self.root / 'repo:"1"'  # needs quoting as an alternate object directory
+        subprocess.run(['git', 'init', '-q', '-b', 'base', repo], check=True)
+        def commit(name, text):
+            (repo / name).write_text(text)
+            h.git(repo, 'add', name)
+            self.assertIsNotNone(h.git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                                       'commit', '-qm', text))
+            return h.git(repo, 'rev-parse', 'HEAD')
+        root = commit('file', 'root')
+        base = commit('file', 'base')
+        heads = []
+        for name in ('other', 'file'):
+            self.assertIsNotNone(h.git(repo, 'checkout', '-q', '--detach', root))
+            heads.append(commit(name, 'fix'))
+        def objects():
+            return sorted((repo / '.git/objects').rglob('*'))
+        before = objects()
+        real_run = subprocess.run
+        stores = []
+        def run(cmd, **kwargs):
+            result = real_run(cmd, **kwargs)
+            if 'merge-tree' in cmd:
+                store = Path(kwargs['env']['GIT_OBJECT_DIRECTORY'])
+                self.assertTrue(any(p.is_file() for p in store.rglob('*')))  # the merge wrote here
+                stores.append(store)
+            return result
+        with patch.object(h.subprocess, 'run', side_effect=run):
+            for scratch, root in ((os.environ['SHEPHERD_SCRATCH'], self.root / 'new/scratch'),
+                                  ('', self.root / '.cache/shepherd')):
+                with self.subTest(root=root), patch.dict(os.environ, HOME=str(self.root), SHEPHERD_SCRATCH=scratch):
+                    self.assertFalse(root.exists())
+                    stores.clear()
+                    self.assertEqual([h.merge_conflict(str(repo), base, head) for head in heads], [False, True])
+                    self.assertEqual([s.parent for s in stores], [root, root])
+                    self.assertEqual(list(root.iterdir()), [])
+        self.assertEqual(objects(), before)
+
+    def test_merge_tree_errors_are_not_conflicts(self):
+        with patch.object(h, 'git', return_value='objects'), patch.object(h.subprocess, 'run') as run:
+            for code, conflict in ((0, False), (1, True)):
+                run.return_value = subprocess.CompletedProcess([], code, '', '')
+                self.assertIs(h.merge_conflict(str(self.root), 'base', 'head'), conflict)
+            run.return_value = subprocess.CompletedProcess([], 128, '', 'fatal: unknown rev --write-tree')
+            with self.assertRaisesRegex(h.Die, 'unknown rev'):
+                h.merge_conflict(str(self.root), 'base', 'head')
+        self.assertEqual(os.listdir(os.environ['SHEPHERD_SCRATCH']), [])
+
     def test_codex_reviews_need_the_full_head(self):
         args = Namespace(key=self.key, kind='codex', result='pass', head='a' * 40, base='master',
                          merge_base='b' * 40, note=None)
@@ -964,6 +1053,163 @@ class HostTests(unittest.TestCase):
             with patch.object(h, 'HOST', 'claude'):
                 goals, _, _ = h.goals(rec, info, dict(baseRefOid='b' * 40), 'codex')
             self.assertTrue(goals['codex'].startswith('stale'))
+
+    def test_review_both_clients(self):
+        directory = self.root / 'checkout'
+        subprocess.run(['git', 'init', '-q', '-b', 'fix', directory], check=True)
+        def commit(text, repo=directory):
+            (repo / 'file').write_text(text)
+            h.git(repo, 'add', 'file')
+            self.assertIsNotNone(h.git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                                       'commit', '-qm', text))
+            return h.git(repo, 'rev-parse', 'HEAD')
+        base = commit('base')
+        upstream = self.root / 'upstream'
+        subprocess.run(['git', 'clone', '-q', directory, upstream], check=True)
+        advanced = commit('advanced', upstream)
+        head = commit('fix')
+        st = h.load()
+        rec = st['prs'][self.key]
+        rec.update(dir=str(directory), state='active', remote='fork', log=['earlier finding'])
+        h.save(st)
+        info = dict(repo='owner/repo', title="PR's title", head=head, base='main', errors=[], mergeable='MERGEABLE')
+        args = Namespace(key=self.key, kind='claude', head=head)
+        def resolve(_):
+            local = h.local_state(dict(dir=str(directory), remote='fork', pushurls=['url']),
+                                  dict(headRefName='fix', headRefOid=head))
+            return dict(info, local=local), dict(baseRefOid=base)
+
+        with patch.object(h, 'resolve', side_effect=resolve), \
+                patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH']):
+            for kind in ('claude', 'codex'):
+                args.kind = kind
+                cli = self.root / kind
+                cli.write_text('#!/bin/sh\necho "$@" > args\ncat > prompt\necho "VERDICT: CLEAN"\n')
+                cli.chmod(0o700)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    h.cmd_review(args)
+                data = json.loads(out.getvalue())
+                self.assertEqual((data['kind'], data['verdict']), (kind, 'CLEAN'))
+                self.assertEqual((data['head'], data['base'], data['merge_base']), (head, 'main', base))
+                prompt = (directory / 'prompt').read_text()
+                self.assertIn(f'{base}..{head}', prompt)
+                self.assertIn(info['title'], prompt)
+                self.assertNotIn('earlier finding', prompt)
+                flags = (directory / 'args').read_text()
+                if kind == 'claude':
+                    self.assertIn('--permission-mode plan', flags)
+                    self.assertIn('--no-session-persistence', flags)
+                else:
+                    self.assertIn('--sandbox read-only', flags)
+                    self.assertIn('--ephemeral', flags)
+                self.assertNotIn('reviews', h.load()['prs'][self.key])
+            with patch.object(h, 'run_review') as reviewer:
+                (directory / 'file').write_text('dirty')
+                with self.assertRaisesRegex(h.Die, 'clean checkout'):
+                    h.cmd_review(args)
+                (directory / 'file').write_text('fix')
+                with self.assertRaisesRegex(h.Die, 'current local head'):
+                    h.cmd_review(Namespace(key=self.key, kind='codex', head=base))
+                reviewer.assert_not_called()
+                def stop(*_):
+                    st = h.load()
+                    st['prs'][self.key]['state'] = 'stopped'
+                    h.save(st)
+                    return 'VERDICT: CLEAN', 'CLEAN'
+                reviewer.side_effect = stop
+                with self.assertRaisesRegex(h.Die, 'record changed'):
+                    h.cmd_review(args)
+                with self.assertRaisesRegex(h.Die, 'active claim'):
+                    h.cmd_review(args)
+                self.assertEqual(reviewer.call_count, 1)
+            h.save(st)
+            for changed in (dict(info, head=base), dict(info, base='new'), dict(info, errors=['no label'])):
+                before, pr = resolve(self.key)
+                after = dict(changed, local=before['local'])
+                with patch.object(h, 'resolve', side_effect=[(before, pr), (after, pr)]), \
+                        self.assertRaisesRegex(h.Die, 'PR or checkout changed'):
+                    h.cmd_review(args)
+            # the base advanced to an unfetched commit, leaving the merge-base alone
+            self.assertIsNone(h.git(directory, 'cat-file', '-e', advanced))
+            self.assertIsNotNone(h.git(directory, 'remote', 'add', 'upstream', str(upstream)))
+            before, pr = resolve(self.key)
+            with patch.object(h, 'resolve', side_effect=[(before, pr), (before, dict(baseRefOid=advanced))]), \
+                    patch.object(h, 'matching_remotes', return_value=['upstream']), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                h.cmd_review(args)
+            self.assertEqual(json.loads(out.getvalue())['merge_base'], base)
+            with patch.object(h, 'resolve', side_effect=[(before, pr), (before, dict(baseRefOid=head))]), \
+                    self.assertRaisesRegex(h.Die, 'merge-base changed'):
+                h.cmd_review(args)
+            cli.write_text('#!/bin/sh\necho dirty > file\necho "VERDICT: CLEAN"\n')
+            with self.assertRaisesRegex(h.Die, 'checkout changed'):
+                h.cmd_review(args)
+
+    def test_review_errors(self):
+        cli = self.root / 'claude'
+        def run(script):
+            cli.write_text('#!/bin/sh\n' + script)
+            cli.chmod(0o700)
+            return h.run_review('claude', self.root, 'Title', 'a' * 40, 'b' * 40)
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH']):
+            self.assertEqual(run('echo "file:42 High actionable"\necho "VERDICT: ISSUES"\n'),
+                             ('file:42 High actionable\nVERDICT: ISSUES', 'ISSUES'))
+            with self.assertRaisesRegex(h.Die, 'missing final verdict'):
+                run('echo "VERDICT: CLEAN"\necho "Could not read commits"\n')
+            with self.assertRaisesRegex(h.Die, 'exited 1: failed'):
+                run('echo "VERDICT: CLEAN"\necho failed >&2\nexit 1\n')
+            # a timeout must also kill what a launcher started
+            with patch.object(h, 'REVIEW_TIMEOUT', 2), self.assertRaisesRegex(h.Die, 'timed out'):
+                run('sleep 120 &\necho $! > child\nwait\n')
+        self.assert_exits(int((self.root / 'child').read_text()))
+        cli.unlink()
+        with patch.dict(os.environ, PATH=str(self.root)), self.assertRaisesRegex(h.Die, 'could not start'):
+            h.run_review('claude', self.root, 'Title', 'a' * 40, 'b' * 40)
+
+    def assert_exits(self, pid):
+        def exited():
+            try:
+                return h.proc_stat(pid)[0] == 'Z'
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+        for _ in range(100):
+            if exited():
+                break
+            time.sleep(.01)
+        self.assertTrue(exited())
+
+    def test_terminated_review_kills_reviewer(self):
+        cli, child = self.root / 'claude', self.root / 'child'
+        cli.write_text('#!/bin/sh\nsleep 120 &\necho $! > child\nwait\n')
+        cli.chmod(0o700)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
+                   PYTHONPATH=str(Path(h.__file__).resolve().parent))
+        # the signal may be ignored where the tests run
+        script = ('import signal, sys, shepherd as h; signal.signal(int(sys.argv[1]), signal.SIG_DFL); '
+                  'h.run_review("claude", ".", "Title", "a", "b")')
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                child.write_text('')
+                with subprocess.Popen([sys.executable, '-c', script, str(int(sig))], cwd=self.root, env=env) as helper:
+                    try:
+                        for _ in range(1000):
+                            if child.read_text().endswith('\n'):
+                                break
+                            time.sleep(.01)
+                        pid = int(child.read_text())
+                        helper.send_signal(sig)
+                        self.assertEqual(helper.wait(10), 128 + sig)
+                    finally:
+                        helper.kill()
+                self.assert_exits(pid)
+
+    def test_ignored_signal_stays_ignored(self):
+        previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            with h.exit_on_signals(signal.SIGHUP):
+                self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, previous)
 
     def test_snapshot_retries_changed_review(self):
         st = h.load()
