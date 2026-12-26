@@ -762,7 +762,7 @@ def main():
     if shepherd:
         # the URL has GitHub's own spelling of owner/repo, as the PR search does
         shepherd = [p for p in shepherd if repo_wanted(cfg, "/".join(str(p.get("url")).split("/")[3:5]))]
-        # per PR: a live session's running entry, else the latest record of any state from any
+        # per PR: a live claim, else the latest record of any state from any
         # session (done losing a tie), shown only if it is done at the open PR's current head and base
         # with passing CI, no conflict and no contrary AP-Review verdict
         by_url = {p["url"]: p for p in prs}
@@ -774,14 +774,17 @@ def main():
         rank = {"blocked": 2, "active": 1}
 
         def order(p):
-            running = p["state"] in rank and bool(p.get("live"))
-            return (running, rank[p["state"]] if running else 0, 0 if running else p.get("updated") or 0,
-                    "" if running else (p.get("last") or "")[:16], p["state"] != "done")
+            if p["state"] in rank and p.get("live") is True:
+                return (True, rank[p["state"]], p.get("updated") or 0)
+            return (False, p.get("updated") or 0, (p.get("last") or "")[:16], p["state"] != "done")
+        open_urls = {pr["url"] for pr in raw if pr["state"] == "OPEN"}
         best = {}
         for p in shepherd:
             if p["url"] not in best or order(p) > order(best[p["url"]]):
                 best[p["url"]] = p
-        shepherd = [dict(p, draft=by_url.get(p["url"], {}).get("draft")) for p in best.values() if order(p)[0] or
+        shepherd = [dict(p, draft=by_url.get(p["url"], {}).get("draft")) for p in best.values()
+                    if p["state"] in rank and (p.get("live") is True or
+                       p.get("live", False) is None and p["url"] in open_urls) or
                     p["state"] == "done" and p.get("head") and head.get(p["url"], "").startswith(p["head"])
                     and p["url"] in review_ok and by_url[p["url"]]["ci"] == "SUCCESS"
                     and p.get("base") in (None, base.get(p["url"]))]
