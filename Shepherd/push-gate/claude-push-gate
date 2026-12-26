@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 '''
-Claude Code PreToolUse hook for Bash: whitelist gate for git push.
+Git push gate for Claude Code PreToolUse and Codex Bash hooks.
+With --codex PreToolUse or --codex PermissionRequest, both local reviews and
+the owning thread's snapshot must approve the full SHA and allow-listed target.
+Codex accepts the standalone command in CODEX_FORM with a pinned lease.
 
+Claude Code:
 allow: the whole command is exactly
          [cd DIR &&] git [-C DIR]... push [safe opts] REMOTE REFSPEC... [2>&1] [| tail N]
        and every destination is an allow-listed (repo top-level, remote, branch) from
@@ -15,12 +19,15 @@ later command that runs it can't be seen from here.
 '''
 
 import codecs
+import datetime
+import hashlib
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import time
 
 ALLOW_FILE = os.path.expanduser('~/.claude/push_allow_list.jsonl')
 
@@ -35,6 +42,10 @@ GENERIC = ('git push is only allowed as a standalone command of the form '
            '`[cd DIR &&] git [-C DIR] push [opts] REMOTE BRANCH [2>&1] [| tail -N]` to a target '
            'allowed with git-allow-push. If this command is not a push, keep the word "push" out '
            'of it (e.g. write a commit message with the Write tool and use git commit -F FILE)')
+CODEX_FORM = 'git -C ABSOLUTE_DIR push --no-follow-tags --force-with-lease=refs/heads/BRANCH:PRHEAD -- REMOTE SHA:refs/heads/BRANCH'
+CODEX_GENERIC = (f'in Codex git push is only allowed as the standalone Shepherd command `{CODEX_FORM}` '
+                 'for a reviewed commit. If this command is not a push, keep the word "push" out of it '
+                 '(e.g. write a commit message to a file and use git commit -F FILE)')
 
 
 class Deny(Exception):
@@ -45,14 +56,18 @@ class NotStandalone(Exception):
     pass
 
 
-def decide(decision, reason):
+def decide(event, decision, reason):
     # the reason can quote the command or a remote URL: never echo credentials
     reason = redact_userinfo(reason)
     reason = re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^\s?]*)\?\S*', r'\1?***', reason)
-    print(json.dumps({'hookSpecificOutput': {
-        'hookEventName': 'PreToolUse',
-        'permissionDecision': decision,
-        'permissionDecisionReason': reason}}))
+    if event == 'PermissionRequest':
+        policy = {'behavior': decision}
+        if decision == 'deny':
+            policy['message'] = reason
+        output = {'decision': policy}
+    else:
+        output = {'permissionDecision': decision, 'permissionDecisionReason': reason}
+    print(json.dumps({'hookSpecificOutput': dict(output, hookEventName=event)}))
     sys.exit(0)
 
 
@@ -404,32 +419,211 @@ def check_allowed(d, remote, refspecs, opts, allow):
     return f'{remote}/{",".join(sorted(branches))} from {top}'
 
 
-def main():
+def inside(path, parent):
+    return os.path.commonpath([path, parent]) == parent
+
+
+def check_hooks(directory):
+    '''Only hooks in the repository's default hooks directory are trusted.'''
+    if git(directory, 'config', '--get', 'core.hooksPath') is not None:
+        raise Deny('core.hooksPath is configured; an unattended push only runs hooks from the default hooks directory')
+    if git(directory, 'config', '--get-regexp', r'^hook\..*\.event$', '^(pre-push|reference-transaction)$') is not None:
+        raise Deny('a configured hook handles pre-push or reference-transaction')
+    common = git(directory, 'rev-parse', '--git-common-dir')
+    if common is None:
+        raise Deny(f'cannot find the git directory of {directory}')
+    hooks = os.path.join(os.path.realpath(os.path.join(directory, common)), 'hooks')
+    for name in ('pre-push', 'reference-transaction'):
+        hook = os.path.realpath(os.path.join(hooks, name))
+        if os.path.realpath(hooks) != hooks or not inside(hook, hooks):
+            raise Deny(f'{hooks} or its {name} hook is a symlink leading outside it; an unattended push only '
+                       'runs hooks from the default hooks directory')
+
+
+def claim_time(rec, mtime):
+    '''Only a current legacy claim can inherit the shared file timestamp.'''
+    times = [rec.get('updated')]
+    try:
+        # second precision: round up
+        times.append(datetime.datetime.fromisoformat(rec['last_check_iso']).timestamp() + 1)
+    except (KeyError, TypeError, ValueError):
+        pass
+    times = [t for t in times if isinstance(t, (int, float))]
+    if times:
+        return max(times)
+    return mtime if rec.get('state') in ('active', 'blocked') else None
+
+
+def check_claims(state_dir, owner, key, directory, branch, since):
+    '''deny if another session claimed the PR or checkout, or passed a snapshot of it, after ours'''
+    for name in sorted(os.listdir(state_dir)):
+        if not name.endswith('.json') or name[:-5] == owner:
+            continue
+        try:
+            with open(os.path.join(state_dir, name)) as f:
+                st = json.load(f)
+                stat = os.fstat(f.fileno())
+            claims = list(st['prs'].items())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # not a claim shepherd.py would honour either
+        released = st.get('released_claims', [])
+        # An unreadable release could concern this PR, but can only supersede
+        # the snapshot if the state file changed since it began. Round up for
+        # filesystems with second-resolution timestamps.
+        if not isinstance(released, list):
+            released = [None]
+        for rec in released:
+            if not isinstance(rec, dict) or not isinstance(rec.get('key'), str) or not rec['key']:
+                if stat.st_ctime + 1 >= since:
+                    raise Deny(f'Shepherd session {name[:-5]} has an unreadable released claim; take a new snapshot')
+                continue
+            claims.append((rec['key'], rec))
+        for k, r in claims:
+            if not isinstance(r, dict):
+                if k.lower() == key.lower():
+                    raise Deny(f'Shepherd session {name[:-5]} has an unreadable claim for {k}')
+                continue
+            same = k.lower() == key.lower() or (
+                isinstance(r.get('dir'), str) and os.path.realpath(r['dir']) == directory and r.get('branch') == branch)
+            if same and (claimed := claim_time(r, stat.st_mtime)) is not None and claimed >= since:
+                raise Deny(f'Shepherd session {name[:-5]} has claimed {k} since the reviewed snapshot; '
+                           'take a new snapshot')
+
+
+def check_shepherd(data, cmd, directory, remote, specs, opts):
+    """Only the owning Codex thread may send its reviewed SHA to this branch."""
+    sid = data.get('session_id')
+    if not isinstance(sid, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', sid):
+        raise Deny('missing Codex session identity')
+    if len(specs) != 1:
+        raise Deny('expected a single reviewed commit and destination')
+    match = re.fullmatch(r'([0-9a-f]{40}):refs/heads/(.+)', specs[0])
+    if not match:
+        raise Deny('name the full reviewed commit and destination branch')
+    head, branch = match.groups()
+    # Match the entire command, including options. No compound commands, pipes,
+    # shell expansions, unpinned force, or other actions share the approval.
+    words = ['git', '-C', directory, 'push', *opts, '--', remote, specs[0]]
+    if shlex.split(cmd) != words or remote.startswith('-'):
+        raise Deny(f'use the standalone form {CODEX_FORM} with the resolved checkout path {directory}')
+    owner = 'codex-' + sid
+    state_dir = os.path.expanduser('~/.claude/shepherd')
+    try:
+        with open(os.path.join(state_dir, owner + '.json')) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        raise Deny('no readable Shepherd state for this Codex session')
+    if st.get('session') != owner or st.get('host') != 'codex':
+        raise Deny('Shepherd session identity mismatch')
+    approved = []
+    reason = 'this Codex session has no active claim for that checkout, remote and branch'
+    for key, rec in st['prs'].items():
+        if (rec.get('state') == 'active' and rec.get('dir') and os.path.realpath(rec['dir']) == directory
+                and (rec.get('remote'), rec.get('branch')) == (remote, branch)):
+            try:
+                check_approval(st, rec, key, state_dir, owner, directory, remote, branch, head, opts)
+            except Deny as e:
+                reason = str(e)
+            else:
+                approved.append(key)
+    if not approved:
+        raise Deny(reason)
+    if len(approved) != 1:
+        raise Deny('multiple Shepherd claims approve this push')
+    if git(directory, 'symbolic-ref', '-q', 'HEAD') != 'refs/heads/' + branch or git(directory, 'rev-parse', 'HEAD') != head:
+        raise Deny('checkout moved since the reviewed snapshot')
+    check_hooks(directory)
+
+
+def check_approval(st, rec, key, state_dir, owner, directory, remote, branch, head, opts):
+    if 'owner' in rec or 'owner' in st:
+        client = rec.get('owner', st.get('owner'))
+        try:
+            pid = client['pid']
+            if type(pid) is not int or pid <= 1:
+                raise Deny('invalid Codex owner PID')
+            if (client['namespace'] != os.readlink('/proc/self/ns/pid')
+                    or client['namespace'] != os.readlink(f'/proc/{pid}/ns/pid')):
+                raise Deny('cannot verify the Codex client from this PID namespace')
+            with open('/proc/sys/kernel/random/boot_id') as f:
+                boot = f.read().strip()
+            with open(f'/proc/{pid}/stat') as f:
+                stat = f.read().rsplit(')', 1)[1].split()
+            if boot != client['boot'] or stat[0] == 'Z' or stat[19] != client['start']:
+                raise Deny('the owning Codex client has exited')
+        except (OSError, KeyError, IndexError, TypeError, ValueError):
+            raise Deny('cannot verify the owning Codex client')
+    if rec.get('push_head') != head or not all(
+            (rec.get('reviews', {}).get(k) or {}).get('result') == 'pass' and
+            (rec['reviews'][k].get('head') == head) for k in ('claude', 'codex')):
+        raise Deny('take a successful Shepherd snapshot with both local reviews at this full commit')
+    # the approval covers only the target and push URLs that snapshot resolved
+    target = rec.get('push_target')
+    urls = (git(directory, 'remote', 'get-url', '--push', '--all', remote) or '').splitlines()
+    digest = hashlib.sha256('\n'.join(urls).encode()).hexdigest()
+    since = target.get('at') if isinstance(target, dict) else None
+    if not isinstance(since, (int, float)) or target != dict(
+            dir=directory, remote=remote, branch=branch, urls=digest, at=since):
+        raise Deny('the checkout, remote, branch or push URLs differ from the reviewed snapshot; take a new one')
+    if not 0 <= time.time() - since <= 300:
+        raise Deny('take a new Shepherd snapshot within five minutes of pushing')
+    check_claims(state_dir, owner, key, directory, branch, since)
+    previous = rec.get('last_head')
+    if not isinstance(previous, str) or not re.fullmatch(r'[0-9a-f]{40}', previous):
+        raise Deny('take a new snapshot to pin the remote PR head')
+    if git(directory, 'merge-base', '--is-ancestor', previous, head) is None and rec.get('rewritten_from') != previous:
+        raise Deny('non-fast-forward update requires a rewrite from the observed PR head')
+    expected = ['--no-follow-tags', f'--force-with-lease=refs/heads/{branch}:{previous}']
+    if opts != expected:
+        raise Deny('expected push options: ' + ' '.join(expected))
+
+
+def main(event=None):
     try:
         data = json.load(sys.stdin)
     except ValueError:
+        if event:
+            decide(event, 'deny', 'invalid Codex hook input')
         return
-    # Monitor runs shell commands too
+    if event and (not isinstance(data, dict) or data.get('hook_event_name') != event or data.get('tool_name') != 'Bash'):
+        decide(event, 'deny', 'unexpected Codex hook event or tool')
+    # Claude's Monitor tool runs a shell command too
     if not isinstance(data, dict) or data.get('tool_name') not in ('Bash', 'Monitor'):
         return
     ti = data.get('tool_input')
     cmd = ti.get('command') if isinstance(ti, dict) else None
     if not isinstance(cmd, str):
+        if event:
+            decide(event, 'deny', 'missing Codex shell command')
         return
     cwd = data.get('cwd') if isinstance(data.get('cwd'), str) else os.getcwd()
     try:
+        # A literal object lookup can name a file containing the word "push".
+        if event and re.fullmatch(r'git[ \t]+(?:show|cat-file[ \t]+-[pet])[ \t]+'
+                                  r'[A-Za-z0-9_][A-Za-z0-9_./-]*:[A-Za-z0-9_./-]+', cmd):
+            return
         if not suspicious(cmd, cwd):
             return
         try:
             d, remote, refspecs, opts = parse_push(cmd, cwd)
         except (NotStandalone, ValueError) as e:
-            decide('deny', f'{GENERIC} [{e}]')
-        decide('allow', 'allow-listed push: ' + check_allowed(d, remote, refspecs, opts, load_allow()))
+            decide(event or 'PreToolUse', 'deny', f'{CODEX_GENERIC if event else GENERIC} [{e}]')
+            return
+        if event:
+            check_shepherd(data, cmd, d, remote, refspecs, opts)
+        reason = check_allowed(d, remote, refspecs, opts, load_allow())
+        if event != 'PreToolUse':
+            decide(event or 'PreToolUse', 'allow', 'allow-listed push: ' + reason)
     except Deny as e:
-        decide('deny', str(e))
+        decide(event or 'PreToolUse', 'deny', str(e))
     except Exception as e:
-        decide('deny', f'claude-push-gate internal error on a possible push: {e!r}')
+        decide(event or 'PreToolUse', 'deny', f'push gate internal error: {e!r}')
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 1:
+        main()
+    elif sys.argv[1:] in (['--codex', 'PreToolUse'], ['--codex', 'PermissionRequest']):
+        main(sys.argv[2])
+    else:
+        sys.exit('usage: claude-push-gate [--codex PreToolUse|PermissionRequest]')

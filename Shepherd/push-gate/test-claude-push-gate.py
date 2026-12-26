@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # tests for claude-push-gate (next to this script); runs a private copy against a scratch allow list
-import atexit, json, os, shutil, subprocess, sys, tempfile
+import atexit, datetime, hashlib, json, os, shutil, subprocess, sys, tempfile, time
 
 # hermetic: no user or system git config (aliases, followTags, signing), a fixed identity
 os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
@@ -122,6 +122,116 @@ check('deny', gate(P, cwd=d), 'from a non-repo dir')
 check('allow', gate(f'git -C {R} push fork pr-foo', cwd=d), 'git -C from elsewhere')
 check('deny', gate('git push fork pr-foo^:refs/heads/pr-foo'), 'source is a revision expression')
 SHA = subprocess.run(['git', '-C', R, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+# Exercise both native Codex events with a real checkout and an isolated HOME.
+codex_home_dir = os.path.join(d, 'codex-user')
+state_dir = os.path.join(codex_home_dir, '.claude', 'shepherd')
+os.makedirs(state_dir)
+snapped = time.time()
+record = dict(state='active', dir=R, remote='fork', branch='pr-foo', push_head=SHA, last_head=SHA,
+              push_target=dict(dir=R, remote='fork', branch='pr-foo', at=snapped,
+                               urls=hashlib.sha256(b'/nonexistent').hexdigest()),
+              reviews={k: dict(head=SHA, result='pass') for k in ('claude', 'codex')})
+
+def codex_case(cmd, want, sid='abc'):
+    for event in ('PreToolUse', 'PermissionRequest'):
+        inp = dict(hook_event_name=event, tool_name='Bash', cwd=B, session_id=sid,
+                   tool_input={'command': cmd})
+        with open(os.path.join(state_dir, 'codex-abc.json'), 'w') as f:
+            json.dump(dict(host='codex', session='codex-abc', prs={'owner/repo#1': record}), f)
+        out = subprocess.run([hook, '--codex', event], input=json.dumps(inp), capture_output=True,
+                             text=True, check=True, env=dict(os.environ, HOME=codex_home_dir))
+        result = 'none'
+        if out.stdout.strip():
+            decision = json.loads(out.stdout)['hookSpecificOutput']
+            assert decision['hookEventName'] == event
+            result = decision['permissionDecision'] if event == 'PreToolUse' else decision['decision']['behavior']
+        check('none' if event == 'PreToolUse' and want == 'allow' else want, result, event + ' ' + cmd)
+
+prefix = f'git -C {R} push --no-follow-tags'
+ref = f'-- fork {SHA}:refs/heads/pr-foo'
+cmd = prefix + f' --force-with-lease=refs/heads/pr-foo:{SHA} ' + ref
+codex_case(cmd, 'allow')
+codex_case(prefix + ' ' + ref, 'deny')
+record['last_head'] = 'b' * 40
+codex_case(prefix + ' --force-with-lease=refs/heads/pr-foo:' + record['last_head'] + ' ' + ref, 'deny')
+record['last_head'] = SHA
+codex_case('git status', 'none')
+codex_case(cmd, 'deny', sid='other')
+codex_case(cmd.replace('pr-foo', 'master'), 'deny')
+codex_case(cmd.replace(SHA, 'HEAD'), 'deny')
+codex_case(cmd + ' | tail -2', 'deny')
+codex_case(cmd + ' && true', 'deny')
+codex_case(prefix + ' --force ' + ref, 'deny')
+# the approval is bound to the target and push URLs its snapshot resolved
+for field, value in (('remote', 'origin'), ('dir', B), ('urls', 'x'), ('at', None), ('at', snapped - 301)):
+    saved = record['push_target'][field]
+    record['push_target'][field] = value
+    codex_case(cmd, 'deny')
+    record['push_target'][field] = saved
+del record['push_target']
+codex_case(cmd, 'deny')
+record['push_target'] = dict(dir=R, remote='fork', branch='pr-foo', at=snapped,
+                             urls=hashlib.sha256(b'/nonexistent').hexdigest())
+# another session's claim on the PR or the checkout, newer than the snapshot, voids the approval
+rival = os.path.join(state_dir, 'rival.json')
+def claim(key, **fields):
+    with open(rival, 'w') as f:
+        json.dump(dict(session='rival', prs={key: dict(dict(state='active', dir=B, branch='x'), **fields)}), f)
+claim('Owner/Repo#1', updated=snapped + 1)
+codex_case(cmd, 'deny')
+claim('owner/repo#1', state='blocked', updated=snapped - 9,
+      last_check_iso=datetime.datetime.fromtimestamp(snapped + 5).astimezone().isoformat(timespec='seconds'))
+codex_case(cmd, 'deny')
+claim('owner/repo#2', dir=R, branch='pr-foo', updated=snapped + 1)
+codex_case(cmd, 'deny')
+claim('owner/repo#1')
+codex_case(cmd, 'deny')
+claim('owner/repo#1', updated=snapped - 9)  # a stale claim from before the snapshot
+codex_case(cmd, 'allow')
+claim('owner/repo#1', state='stopped', updated=snapped + 1)
+codex_case(cmd, 'deny')
+for finished in ('done', 'stopped', 'merged'):
+    claim('owner/repo#1', state=finished)
+    codex_case(cmd, 'allow')
+claim('owner/repo#2', dir=R, branch='other', updated=snapped + 1)
+codex_case(cmd, 'allow')
+os.unlink(rival)
+# an unattended push only runs hooks from the default hooks directory
+outside = os.path.join(d, 'hooks')
+default = os.path.join(R, '.git', 'hooks')
+os.makedirs(os.path.join(R, 'tools'))
+os.makedirs(outside)
+os.makedirs(default, exist_ok=True)
+for path in ('tools', os.path.join(R, 'tools'), outside, default):
+    sh(f'git config core.hooksPath {path}')
+    codex_case(cmd, 'deny')
+sh('git config --unset core.hooksPath')
+codex_case(cmd, 'allow')
+prepush = os.path.join(default, 'pre-push')
+for link_to, verdict in ((os.path.join(R, 'tools', 'check'), 'deny'), (os.path.join(outside, 'check'), 'deny'),
+                         ('checks/run', 'allow')):
+    os.symlink(link_to, prepush)
+    codex_case(cmd, verdict)
+    os.unlink(prepush)
+os.rename(default, default + '.real')
+os.symlink(outside, default)
+codex_case(cmd, 'deny')
+os.unlink(default)
+os.rename(default + '.real', default)
+codex_case(cmd, 'allow')
+sh('git remote set-url --push fork /changed')
+codex_case(cmd, 'deny')
+sh('git remote set-url --push fork /nonexistent')
+record['reviews']['codex']['result'] = 'fail'
+codex_case(cmd, 'deny')
+record['reviews']['codex']['result'] = 'pass'
+record.update(rewritten_from='b' * 40, last_head='b' * 40)
+lease_cmd = prefix + ' --force-with-lease=refs/heads/pr-foo:' + record['last_head'] + ' ' + ref
+codex_case(lease_cmd, 'allow')
+codex_case(cmd, 'deny')
+record['state'] = 'blocked'
+codex_case(lease_cmd, 'deny')
+
 check('allow', gate(f'git push --force-with-lease=pr-foo:{SHA} fork {SHA}:refs/heads/pr-foo'), 'exact commit to the branch')
 check('deny', gate(f'git push fork {SHA}:refs/heads/master'), 'exact commit to another branch')
 check('deny', gate(f'git push fork {SHA}'), 'commit without a destination')

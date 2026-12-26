@@ -35,6 +35,44 @@ The `Monitor` tool runs shell commands too, so the hook checks both tools.
 Don't also add settings deny rules for `git push`, because those would block the
 allowed pushes too.
 
+## Codex
+
+The Codex hooks also apply to fixer and reviewer sessions. A read-only command such as
+`git log --grep push` or `git diff -- Shepherd/push-gate/` can trigger the same denial.
+
+From this directory, install a user-owned copy of the checker outside the checkout:
+
+    install -Dm755 claude-push-gate ~/.codex/hooks/shepherd-push-gate
+
+Install [hooks.json](hooks.json) as `$CODEX_HOME/hooks.json` (default
+`~/.codex/hooks.json`). If you already have hooks, append the two matcher groups to
+the corresponding event arrays. Start Codex and review and trust both entries in
+`/hooks`. Reinstall the checker after updating it. The Bash hooks share Claude's
+`~/.claude/push_allow_list.jsonl` and its pinned push URLs.
+
+`PreToolUse` denies unrecognized pushes and checks the active thread's PR,
+checkout, remote, destination branch and full reviewed SHA. `PermissionRequest`
+repeats the checks to approve an eligible escalation. Unrelated shell commands
+continue through normal approval. Codex denies pushes outside the owning Shepherd
+thread, even to listed branches. A missing checker blocks shell calls until the
+checker is restored or the hooks are disabled in `/hooks`. Every Codex push requires a lease pinned to
+the observed PR head. Each push needs a successful Shepherd snapshot within five minutes with both
+local reviews passing. The approval covers only the checkout, remote, branch and
+push URLs that snapshot resolved, and lapses when the next snapshot starts or
+another session claims the PR or checkout. For process-bound claims, both hook
+events must also be able to verify that the recorded client is still alive.
+Because the push runs hooks unattended, only the
+repository's default hooks directory is trusted: the approval is refused when
+`core.hooksPath` is set at all, or when that directory, `pre-push`, or `reference-transaction` is
+a symlink leading outside it. If your global instructions reserve pushes for you, add
+an exception for this reviewed Shepherd push.
+
+The owning thread can write its review and snapshot records. These checks catch
+accidental pushes. A thread could forge those records. The gate independently
+checks the user's allow list, pinned push URLs, lease and hook configuration.
+It trusts other Git configuration that can execute programs during a push,
+including `credential.helper` and `core.fsmonitor`.
+
 ## git-allow-push
 
     git-allow-push                    current repo and branch, default remote
