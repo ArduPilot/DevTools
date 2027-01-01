@@ -47,6 +47,9 @@ DEFAULTS = {
     "shepherd": "",
 }
 
+# the label shepherd.py needs on a PR
+SHEPHERD_LABEL = "AIReview"
+
 PR_FIELDS = '''
 fragment pr on PullRequest {
         id number title url state isDraft createdAt updatedAt mergeable reviewDecision headRefOid baseRefName body
@@ -54,7 +57,7 @@ fragment pr on PullRequest {
         isCrossRepository headRefName headRepository { nameWithOwner }
         headRef { target { ... on Commit { statusCheckRollup { state } } } }
         author { login }
-        labels(first: 10) { nodes { name } }
+        labels(first: 50) { nodes { name } }
         commits(last: 1) { nodes { commit { committedDate author { user { login } } statusCheckRollup { state } } } }
         latestReviews(first: 20) { nodes { author { login } state } }
         reviewRequests(first: 10) {
@@ -356,6 +359,28 @@ def fetch_shepherd(cfg):
         return None
 
 
+def shepherd_candidate(pr):
+    '''a Shepherd tab row for a summarised PR that could be shepherded, with goals worded as shepherd.py does'''
+    ap = pr["apreview"]
+    if ap is None:
+        review = "?"
+    elif not ap["status"]:
+        review = "waiting (no review yet)"
+    elif ap["head_stale"]:
+        review = f"waiting ({ap['status']} at {ap['head'][:10]})"
+    else:
+        review = "pass" if ap["status"] == "ACCEPT" else f"fail ({ap['status']})"
+    return {
+        "key": f"{pr['repo']}#{pr['number']}", "url": pr["url"], "title": pr["title"], "state": "candidate",
+        "head": pr["head"][:10], "session": pr["branch"], "draft": True,
+        "goals": {
+            "claude": "todo", "codex": "todo", "apreview": review,
+            "ci": {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail", "NONE": "none"}.get(pr["ci"], "pending"),
+            "merge": {"MERGEABLE": "ok", "CONFLICTING": "CONFLICT"}.get(pr["mergeable"], "unknown"),
+        },
+    }
+
+
 def fetch_devcall(cfg):
     '''URLs of the items matching the devcall filter, or None if there's no answer'''
     dc = cfg["devcall"] or {}
@@ -504,7 +529,7 @@ def apreview_status(cfg, pr, comments):
                    "url": report.group(1) if report else "", "head": head.group(1) if head else ""}
 
     if not proj and not com:
-        return {"status": "", "url": "", "head_stale": False, "at": ""}
+        return {"status": "", "url": "", "head": "", "head_stale": False, "at": ""}
     # the newer of the two wins; the comment still supplies the report link and reviewed head
     best = proj if not com or (proj and proj["at"] > com["at"]) else com
     com = com or {}
@@ -514,6 +539,7 @@ def apreview_status(cfg, pr, comments):
         "status": best["status"],
         "at": best["at"],
         "url": url or pr["url"],
+        "head": head,
         "head_stale": bool(head) and not pr["headRefOid"].startswith(head),
     }
 
@@ -636,6 +662,7 @@ def summarise(cfg, pr, comments, devcall, deps):
         "branch_ci": branch_ci,
         "head_repo": head_repo,
         "branch": pr["headRefName"],
+        "head": pr["headRefOid"],
         "branch_tree_url": (f"https://github.com/{head_repo}/tree/"
                             + urllib.parse.quote(pr["headRefName"], safe="/")) if head_repo else "",
         "branch_url": (f"https://github.com/{head_repo}/actions?query="
@@ -785,6 +812,11 @@ def main():
                     p["state"] == "done" and p.get("head") and head.get(p["url"], "").startswith(p["head"])
                     and p["url"] in review_ok and by_url[p["url"]]["ci"] == "SUCCESS"
                     and p.get("base") in (None, base.get(p["url"]))]
+    if cfg["shepherd"] and shepherd is not None:
+        # not when the lookup failed: there's no telling which PRs are being shepherded
+        shown = {p["url"] for p in shepherd}
+        shepherd += [shepherd_candidate(p) for p in prs
+                     if p["draft"] and SHEPHERD_LABEL in p["labels"] and p["url"] not in shown]
     write_atomic(cfg["output"], render(cfg, prs, devcall, deps, shepherd), new_mode=0o600)
     write_atomic(known_path(cfg), json.dumps({"scope": search_scope(cfg), "prs": known}), private=True)
     if args.json:
