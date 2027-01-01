@@ -372,7 +372,7 @@ def shepherd_candidate(pr):
         review = "pass" if ap["status"] == "ACCEPT" else f"fail ({ap['status']})"
     return {
         "key": f"{pr['repo']}#{pr['number']}", "url": pr["url"], "title": pr["title"], "state": "candidate",
-        "head": pr["head"][:10], "session": pr["branch"], "draft": True,
+        "head": pr["head"][:10], "session": pr["branch"], "draft": True, "pr_updated": pr["updated"],
         "goals": {
             "claude": "todo", "codex": "todo", "apreview": review,
             "ci": {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail", "NONE": "none"}.get(pr["ci"], "pending"),
@@ -808,7 +808,8 @@ def main():
         for p in shepherd:
             if p["url"] not in best or order(p) > order(best[p["url"]]):
                 best[p["url"]] = p
-        shepherd = [dict(p, draft=by_url.get(p["url"], {}).get("draft")) for p in best.values() if order(p)[0] or
+        shepherd = [dict(p, draft=by_url.get(p["url"], {}).get("draft"), pr_updated=by_url.get(p["url"], {}).get("updated"))
+                    for p in best.values() if order(p)[0] or
                     p["state"] == "done" and p.get("head") and head.get(p["url"], "").startswith(p["head"])
                     and p["url"] in review_ok and by_url[p["url"]]["ci"] == "SUCCESS"
                     and p.get("base") in (None, base.get(p["url"]))]
