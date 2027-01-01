@@ -416,7 +416,7 @@ if (DATA.depends_failed)
   document.querySelector('header').append(el('span', {class: 'meta stale', title: 'see the cron log'},
                                              'dependency status unavailable'));
 
-// Shepherd tab: only while a PR is being shepherded, waits on a question, or is done but still open
+// Shepherd tab: only while a PR is being shepherded, waits on a question, is done but still open, or could be shepherded
 const SHEP = DATA.shepherd || {prs: []};
 if (SHEP.failed)
   document.querySelector('header').append(el('span', {class: 'meta stale', title: 'see the cron log'},
@@ -440,7 +440,7 @@ function apBadge(g) {
   if (v === 'waiting (no review yet)') return badge('none', 'info', 'no review yet');
   return goalBadge(v);
 }
-const STATE_CLS = {active: 'info', blocked: 'warn', done: 'ok'};
+const STATE_CLS = {active: 'info', blocked: 'warn', done: 'ok', candidate: ''};
 // one item per line: the questions put lists and options inline
 function tidy(t) {
   return String(t).replace(/([:.;)])\s+-\s+(?=\S)/g, '$1\n- ').replace(/\s+(Options?:|Choose:)\s*/g, '\n$1 ')
@@ -476,6 +476,7 @@ function copyCode(text) {
 }
 // what's needed to find the session and answer it
 function findIt(p) {
+  if (p.state === 'candidate') return el('div', {class: 'find'}, 'Start it with ', copyCode('/shepherd ' + p.key));
   const w = p.where || {};
   const sep = () => ' · ';
   const bits = [];
@@ -497,15 +498,15 @@ function fitClamps() {
 }
 function shepHay(p) {
   const w = p.where || {};
-  return [p.key, '#' + String(p.key).split('#')[1], p.title, p.session, p.host || 'claude', p.state, p.coder,
+  return [p.key, '#' + String(p.key).split('#')[1], p.title, p.session, p.state === 'candidate' ? '' : p.host || 'claude', p.state, p.coder,
           Object.entries(p.goals || {}).map(([k, v]) => k + ' ' + v).join(' '), p.question, p.last,
           w.title, w.buffer, w.cwd, p.draft ? 'draft' : ''].join(' ').toLowerCase();
 }
 function showShepherd() {
   // blocked and done first: they are waiting on you
-  const ORDER = {blocked: 0, done: 1, active: 2};
+  const ORDER = {blocked: 0, done: 1, active: 2, candidate: 3};
   const terms = prefs.shq.toLowerCase().split(/\s+/).filter(Boolean);
-  const rows = SHEP.prs.filter(p => terms.every(t => shepHay(p).includes(t))).sort((a, b) => cmp(a.state in ORDER ? ORDER[a.state] : 3, b.state in ORDER ? ORDER[b.state] : 3) || cmp(a.key, b.key));
+  const rows = SHEP.prs.filter(p => terms.every(t => shepHay(p).includes(t))).sort((a, b) => cmp(a.state in ORDER ? ORDER[a.state] : 4, b.state in ORDER ? ORDER[b.state] : 4) || cmp(a.key, b.key));
   clamps = [];
   document.getElementById('shrows').replaceChildren(...rows.flatMap(p => {
     const main = el('tr', {class: 'main'},
@@ -516,7 +517,7 @@ function showShepherd() {
            'no loop job — run /shepherd status in this session to restart it') : null),
       el('td', {}, badge(p.state, STATE_CLS[p.state])),
       ['claude', 'codex', 'apreview', 'ci', 'merge'].map(k => el('td', {}, (k === 'apreview' ? apBadge : goalBadge)((p.goals || {})[k]))),
-      el('td', {class: 'num'}, String(p.rounds), el('div', {class: 'sub'}, p.coder)),
+      el('td', {class: 'num'}, p.state === 'candidate' ? null : [String(p.rounds), el('div', {class: 'sub'}, p.coder)]),
       el('td', {class: 'c-time', title: p.last_check || ''}, ago(p.last_check)));
     let body;
     if (p.question) {
@@ -542,7 +543,7 @@ function showShepherd() {
   document.getElementById('shempty').hidden = rows.length > 0;
   const n = s => SHEP.prs.filter(p => p.state === s).length;
   document.getElementById('shcounts').textContent = (terms.length ? rows.length + ' shown · ' : '') +
-    n('active') + ' active · ' + n('blocked') + ' blocked · ' + n('done') + ' done';
+    n('active') + ' active · ' + n('blocked') + ' blocked · ' + n('done') + ' done · ' + n('candidate') + ' candidate' + (n('candidate') === 1 ? '' : 's');
 }
 const tabs = document.getElementById('tabs');
 function setTab(name) {
@@ -555,7 +556,7 @@ function setTab(name) {
   if (shep) fitClamps();
   for (const b of tabs.querySelectorAll('button')) b.setAttribute('aria-selected', String((b.dataset.tab === 'shepherd') === shep));
 }
-if (SHEP.prs.some(p => ['active', 'blocked', 'done'].includes(p.state))) {
+if (SHEP.prs.some(p => ['active', 'blocked', 'done', 'candidate'].includes(p.state))) {
   // bad shepherd data must not stop the PR table being drawn
   try { showShepherd(); tabs.hidden = false; } catch (e) {
     console.error('shepherd tab:', e);
