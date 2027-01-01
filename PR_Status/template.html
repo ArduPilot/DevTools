@@ -46,7 +46,6 @@ table { border-collapse: collapse; width: 100%; min-width: 1100px; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { position: sticky; top: var(--head-h, 53px); background: var(--head); font-weight: 600; font-size: 12px; white-space: nowrap;
   cursor: pointer; user-select: none; }
-th.nosort { cursor: default; }
 th[aria-sort="ascending"]::after { content: " \25B2"; font-size: 9px; }
 th[aria-sort="descending"]::after { content: " \25BC"; font-size: 9px; }
 tbody tr:hover { background: var(--row-hover); }
@@ -123,10 +122,7 @@ button.more { font: inherit; font-size: 12px; padding: 0; margin-top: 2px; borde
 <div id="empty" class="prs-only" hidden>No PRs match.</div>
 <div id="shempty" class="shep-only" hidden>No shepherded PRs match.</div>
 <table class="shep-only">
-  <thead><tr><th class="nosort">PR</th><th class="nosort" title="PR branch, or the Claude session if unknown">branch</th><th class="nosort">state</th>
-    <th class="nosort">claude</th><th class="nosort">codex</th><th class="nosort">AP-Review</th><th class="nosort">CI</th>
-    <th class="nosort">merge</th><th class="nosort num" title="fix rounds and who writes the fixes">rounds</th>
-    <th class="nosort">checked</th></tr></thead>
+  <thead><tr id="shheads"></tr></thead>
   <tbody id="shrows"></tbody>
 </table>
 </main>
@@ -169,7 +165,7 @@ for (const [u, t] of Object.entries(ticks)) {
 }
 save(STATE_KEY, ticks);
 
-const prefs = Object.assign({sort: 'updated', dir: -1, q: '', shq: '', hideDone: false}, load(PREF_KEY, {}));
+const prefs = Object.assign({sort: 'updated', dir: -1, q: '', shq: '', shsort: 'state', shdir: 1, hideDone: false}, load(PREF_KEY, {}));
 
 function ago(iso) {
   if (!iso) return '';
@@ -502,23 +498,63 @@ function shepHay(p) {
           Object.entries(p.goals || {}).map(([k, v]) => k + ' ' + v).join(' '), p.question, p.last,
           w.title, w.buffer, w.cwd, p.draft ? 'draft' : ''].join(' ').toLowerCase();
 }
+// worst first, so an ascending sort puts what needs work at the top
+function goalRank(g) {
+  const v = String(g || '?');
+  return /^fail \(COMMENT\)/.test(v) ? 1 : /^(fail|conflict)/i.test(v) ? 0 : /^stale/.test(v) ? 2 :
+    /^(waiting|pending|todo)/.test(v) ? 3 : /^(pass|ok)/.test(v) ? 5 : 4;
+}
+function goalCol(id, name) {
+  const show = id === 'apreview' ? apBadge : goalBadge;
+  return {id, name, sort: p => goalRank((p.goals || {})[id]), cell: p => show((p.goals || {})[id])};
+}
+// blocked and done first: they are waiting on you
+const ORDER = {blocked: 0, done: 1, active: 2, candidate: 3};
+function prSort(p) {
+  const [repo, n] = String(p.key).toLowerCase().split('#');
+  return repo + '#' + (n || '').padStart(9, '0');
+}
+const SHCOLS = [
+  {id: 'pr', name: 'PR', cls: 'c-title', sort: prSort, cell: p => [
+    el('a', {href: p.url, target: '_blank', rel: 'noopener'}, p.key),
+    el('div', {class: 'sub'}, p.title), el('div', {class: 'sha'}, p.head)]},
+  {id: 'branch', name: 'branch', title: 'PR branch, or the Claude session if unknown',
+   sort: p => String(p.session || '').toLowerCase(), cell: p => [p.session,
+    !p.loop && ['active', 'blocked'].includes(p.state) ? el('div', {class: 'why'},
+      'no loop job — run /shepherd status in this session to restart it') : null]},
+  {id: 'state', name: 'state', sort: p => p.state in ORDER ? ORDER[p.state] : 4, cell: p => badge(p.state, STATE_CLS[p.state])},
+  goalCol('claude', 'claude'), goalCol('codex', 'codex'), goalCol('apreview', 'AP-Review'), goalCol('ci', 'CI'), goalCol('merge', 'merge'),
+  {id: 'rounds', name: 'rounds', cls: 'num', title: 'fix rounds and who writes the fixes', desc: true,
+   sort: p => p.state === 'candidate' ? -1 : p.rounds || 0,
+   cell: p => p.state === 'candidate' ? null : [String(p.rounds), el('div', {class: 'sub'}, p.coder)]},
+  {id: 'checked', name: 'checked', cls: 'c-time', title: 'when Shepherd last checked it', desc: true,
+   sort: p => Date.parse(p.last_check) || 0, cell: p => el('span', {title: p.last_check}, ago(p.last_check))},
+  {id: 'updated', name: 'updated', cls: 'c-time', title: 'last activity on the PR', desc: true,
+   sort: p => Date.parse(p.pr_updated) || 0, cell: p => el('span', {title: p.pr_updated}, ago(p.pr_updated))},
+];
+const shheads = document.getElementById('shheads');
+for (const c of SHCOLS) {
+  const th = el('th', {class: c.cls === 'num' ? 'num' : null, title: c.title, scope: 'col'}, c.name);
+  th.dataset.col = c.id;
+  th.addEventListener('click', () => {
+    if (prefs.shsort === c.id) prefs.shdir = -prefs.shdir;
+    else { prefs.shsort = c.id; prefs.shdir = c.desc ? -1 : 1; }
+    save(PREF_KEY, prefs);
+    showShepherd();
+    fitClamps();
+  });
+  shheads.append(th);
+}
 function showShepherd() {
-  // blocked and done first: they are waiting on you
-  const ORDER = {blocked: 0, done: 1, active: 2, candidate: 3};
+  const col = SHCOLS.find(c => c.id === prefs.shsort) || SHCOLS.find(c => c.id === 'state');
+  for (const th of shheads.children)
+    th.setAttribute('aria-sort', th.dataset.col === col.id ? (prefs.shdir > 0 ? 'ascending' : 'descending') : 'none');
   const terms = prefs.shq.toLowerCase().split(/\s+/).filter(Boolean);
-  const rows = SHEP.prs.filter(p => terms.every(t => shepHay(p).includes(t))).sort((a, b) => cmp(a.state in ORDER ? ORDER[a.state] : 4, b.state in ORDER ? ORDER[b.state] : 4) || cmp(a.key, b.key));
+  const rows = SHEP.prs.filter(p => terms.every(t => shepHay(p).includes(t)))
+    .sort((a, b) => prefs.shdir * cmp(col.sort(a), col.sort(b)) || cmp(prSort(a), prSort(b)));
   clamps = [];
   document.getElementById('shrows').replaceChildren(...rows.flatMap(p => {
-    const main = el('tr', {class: 'main'},
-      el('td', {class: 'c-title'}, el('a', {href: p.url, target: '_blank', rel: 'noopener'}, p.key),
-         el('div', {class: 'sub'}, p.title), el('div', {class: 'sha'}, p.head)),
-      el('td', {}, p.session,
-         !p.loop && ['active', 'blocked'].includes(p.state) ? el('div', {class: 'why'},
-           'no loop job — run /shepherd status in this session to restart it') : null),
-      el('td', {}, badge(p.state, STATE_CLS[p.state])),
-      ['claude', 'codex', 'apreview', 'ci', 'merge'].map(k => el('td', {}, (k === 'apreview' ? apBadge : goalBadge)((p.goals || {})[k]))),
-      el('td', {class: 'num'}, p.state === 'candidate' ? null : [String(p.rounds), el('div', {class: 'sub'}, p.coder)]),
-      el('td', {class: 'c-time', title: p.last_check || ''}, ago(p.last_check)));
+    const main = el('tr', {class: 'main'}, SHCOLS.map(c => el('td', {class: c.cls}, c.cell(p))));
     let body;
     if (p.question) {
       const id = qid(p);
@@ -538,7 +574,7 @@ function showShepherd() {
                                                  : 'All four goals passed at this head; waiting to be merged.'))
         : el('div', {class: 'q last'}, p.last || '');
     }
-    return [main, el('tr', {class: 'detail'}, el('td', {colspan: 10}, body, findIt(p)))];
+    return [main, el('tr', {class: 'detail'}, el('td', {colspan: SHCOLS.length}, body, findIt(p)))];
   }));
   document.getElementById('shempty').hidden = rows.length > 0;
   const n = s => SHEP.prs.filter(p => p.state === s).length;
